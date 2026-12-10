@@ -1,0 +1,6 @@
+{
+  "name": "Beikostzeit — Baby Feeding Planner",
+  "description": "Evidence-based German Beikost complementary feeding calendar, safe preparation guide, recipes, and allergen tracker for Leon.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
