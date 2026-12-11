@@ -22,6 +22,7 @@ import {
   FoodTrialEntry,
   MealReactionOutcome,
   PediatricianAdvice,
+  RecipeItem,
   SymptomTag,
   TextureOption,
 } from '../types';
@@ -30,10 +31,11 @@ import {
   getAllergenExposureHistory,
   getAllergenRotationStatus,
 } from '../utils/allergenUtils';
-import { formatGermanDate } from '../utils/dateUtils';
+import { formatGermanDate, isValidISODate } from '../utils/dateUtils';
 import {
   getOutcomeLabel,
   getSymptomLabel,
+  getTextureLabel,
   OUTCOME_OPTIONS,
   SYMPTOM_TAG_OPTIONS,
   TEXTURE_LABELS,
@@ -47,6 +49,7 @@ interface AllergensViewProps {
   allergenTracking: Record<string, AllergenTracking>;
   calendarEntries: CalendarEntry[];
   allFoods: FoodItem[];
+  customRecipes?: RecipeItem[];
   foodTracking: Record<string, FoodTrackingRecord>;
   pediatricianAdvice: PediatricianAdvice;
   onUpdateAllergenTracking: (allergenId: string, patch: Partial<AllergenTracking>) => void;
@@ -61,6 +64,7 @@ export const AllergensView: React.FC<AllergensViewProps> = ({
   allergenTracking,
   calendarEntries,
   allFoods,
+  customRecipes = [],
   foodTracking,
   pediatricianAdvice,
   onUpdateAllergenTracking,
@@ -329,14 +333,16 @@ export const AllergensView: React.FC<AllergensViewProps> = ({
             calendarEntries,
             foodTracking,
             todayIso,
-            allFoods
+            allFoods,
+            customRecipes
           );
           const exposureHistory = getAllergenExposureHistory(
             ag.id,
             ag.linkedFoodId,
             allFoods,
             foodTracking,
-            calendarEntries
+            calendarEntries,
+            customRecipes
           );
           const matchingFoods = allFoods.filter(
             (f) => f.id === ag.linkedFoodId || f.allergenId === ag.id
@@ -348,7 +354,8 @@ export const AllergensView: React.FC<AllergensViewProps> = ({
                   [ag.id],
                   calendarEntries,
                   allFoods,
-                  allergenTracking
+                  allergenTracking,
+                  customRecipes
                 )
               : null;
 
@@ -622,23 +629,37 @@ export const AllergensView: React.FC<AllergensViewProps> = ({
                           type="button"
                           onClick={() => {
                             const targetId = logFoodId || ag.linkedFoodId;
+                            const safeDate = isValidISODate(logDate) ? logDate : todayIso;
+                            const targetFood = matchingFoods.find((f) => f.id === targetId);
                             onLogTrial(targetId, {
-                              date: logDate,
+                              date: safeDate,
                               texture: logTexture,
                               outcome: logOutcome,
                               symptoms: logSymptoms.length > 0 ? logSymptoms : undefined,
                               notes: logNotes.trim(),
                             });
-                            if (logOutcome !== 'possible_reaction' && logOutcome !== 'refused') {
+                            if (
+                              (!targetFood?.isCommonAllergen || targetFood.allergenId !== ag.id) &&
+                              logOutcome !== 'possible_reaction' &&
+                              logOutcome !== 'refused'
+                            ) {
+                              const firstDate =
+                                track.firstIntroducedDate && track.firstIntroducedDate < safeDate
+                                  ? track.firstIntroducedDate
+                                  : safeDate;
+                              const lastDate =
+                                track.lastOfferedDate && track.lastOfferedDate > safeDate
+                                  ? track.lastOfferedDate
+                                  : safeDate;
                               onUpdateAllergenTracking(ag.id, {
                                 introduced: true,
-                                firstIntroducedDate: track.firstIntroducedDate || logDate,
-                                lastOfferedDate: logDate,
+                                firstIntroducedDate: firstDate,
+                                lastOfferedDate: lastDate,
                               });
                             }
                             setLogId(null);
                             setScheduleBanner(
-                              `Logged ${ag.nameEn} exposure (${getOutcomeLabel(logOutcome)}) on ${formatGermanDate(logDate)}.`
+                              `Logged ${ag.nameEn} exposure (${getOutcomeLabel(logOutcome)}) on ${formatGermanDate(safeDate)}.`
                             );
                           }}
                           className="min-h-[42px] px-4 rounded-xl bg-[#161E29] text-white text-xs font-semibold"
@@ -661,9 +682,12 @@ export const AllergensView: React.FC<AllergensViewProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            onScheduleAllergen(ag, scheduleDate);
+                            const safeScheduleDate = isValidISODate(scheduleDate)
+                              ? scheduleDate
+                              : todayIso;
+                            onScheduleAllergen(ag, safeScheduleDate);
                             setScheduleBanner(
-                              `Scheduled ${ag.nameEn} on ${formatGermanDate(scheduleDate)}.`
+                              `Scheduled ${ag.nameEn} on ${formatGermanDate(safeScheduleDate)}.`
                             );
                             setScheduleId(null);
                           }}
@@ -706,7 +730,7 @@ export const AllergensView: React.FC<AllergensViewProps> = ({
                                 <span className="font-mono tabular-nums">
                                   {formatGermanDate(ev.date)}
                                 </span>{' '}
-                                · {ev.foodName} ({TEXTURE_LABELS[ev.texture].short})
+                                · {ev.foodName} ({getTextureLabel(ev.texture).short})
                               </div>
                               <span
                                 className={`font-semibold ${

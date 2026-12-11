@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { getFoodPhotoUrl } from '../data/foodImages';
-import { getRecipeById } from '../data/recipes';
+import { detectRecipeAllergenIds, getRecipeById } from '../data/recipes';
 import { useModalBehavior } from '../hooks/useModalBehavior';
 import { dismissKeyboard, scrollSearchRowIntoView } from '../hooks/useVisualViewport';
 import {
@@ -265,6 +265,12 @@ export const QuickEditMealSheet: React.FC<QuickEditMealSheetProps> = ({
       ? matchedRecipe.titleEn
       : formatCombinedMealTitle(comboIds, allFoods, resolvedTexture);
 
+    const matchedRecipeAllergens = matchedRecipe
+      ? detectRecipeAllergenIds(matchedRecipe, allFoods)
+      : [];
+    const resolvedAllergenId = allergenFood?.allergenId || matchedRecipeAllergens[0];
+    const resolvedIsAllergen = Boolean(allergenFood || matchedRecipeAllergens.length > 0);
+
     if (!targetEntry) {
       // Creating a brand-new meal for the selected slot on this day
       if (onAddEntry) {
@@ -276,8 +282,8 @@ export const QuickEditMealSheet: React.FC<QuickEditMealSheetProps> = ({
           recipeId: matchedRecipe?.id,
           customTitle: comboIds.length > 1 || matchedRecipe ? title : undefined,
           texture: resolvedTexture,
-          isAllergenIntro: !!allergenFood,
-          allergenId: allergenFood?.allergenId,
+          isAllergenIntro: resolvedIsAllergen,
+          allergenId: resolvedAllergenId,
           completed: false,
           skipped: false,
           outcome: 'not_offered',
@@ -302,8 +308,8 @@ export const QuickEditMealSheet: React.FC<QuickEditMealSheetProps> = ({
         recipeId: matchedRecipe?.id,
         customTitle: comboIds.length > 1 || matchedRecipe ? title : undefined,
         texture: matchedRecipe?.category === 'Porridge' ? 'puree' : undefined,
-        isAllergenIntro: !!allergenFood,
-        allergenId: allergenFood?.allergenId,
+        isAllergenIntro: resolvedIsAllergen,
+        allergenId: resolvedAllergenId,
       });
     } else if (slotChanged && onChangeMealSlot) {
       onChangeMealSlot(targetEntry.id, selectedSlot);

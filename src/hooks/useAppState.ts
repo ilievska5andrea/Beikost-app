@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ALLERGEN_GUIDES } from '../data/allergens';
 import { INITIAL_FOODS } from '../data/foods';
 import {
   buildUpcomingScheduleForProfile,
@@ -14,6 +15,7 @@ import {
   AppState,
   BabyProfile,
   CalendarEntry,
+  CookingMethodGuide,
   DailyNotificationSettings,
   FoodItem,
   FoodTrackingRecord,
@@ -26,8 +28,14 @@ import {
   SymptomTag,
   TextureOption,
 } from '../types';
-import { addDays, toISODate } from '../utils/dateUtils';
-import { formatCombinedMealTitle, normalizeMealSlot } from '../utils/labels';
+import { addDays, isValidISODate, sanitizeISODate, toISODate } from '../utils/dateUtils';
+import {
+  formatCombinedMealTitle,
+  normalizeMealSlot,
+  normalizeOutcome,
+  normalizeSymptomTags,
+  normalizeTexture,
+} from '../utils/labels';
 import {
   getDefaultTextureForProfile,
   normalizeFeedingApproach,
@@ -37,31 +45,347 @@ import {
 import { findMatchingRecipeForFoods } from '../utils/recommendationUtils';
 
 const STORAGE_KEY = 'beikostzeit_leon_v1';
+const CORRUPT_BACKUP_KEY = 'beikostzeit_leon_v1_corrupt_backup';
+
+const VALID_FOOD_CATEGORIES = new Set<FoodItem['category']>([
+  'Vegetables',
+  'Fruits',
+  'Meat',
+  'Fish',
+  'Legumes',
+  'Cereals & Carbohydrates',
+  'Dairy',
+  'Other Foods & Allergens',
+  'Oils, Herbs & Ingredients',
+]);
+
+const VALID_RECIPE_CATEGORIES = new Set<RecipeItem['category']>([
+  'Vegetable',
+  'Fruit',
+  'Iron-Rich',
+  'Porridge',
+]);
+
+const VALID_SHOPPING_CATEGORIES = new Set<ShoppingCategory>([
+  'Produce',
+  'Meat & Fish',
+  'Grains & Pantry',
+  'Dairy & Chilled',
+  'Other',
+]);
+
+const VALID_COOKING_METHODS = new Set<CookingMethodGuide['method']>([
+  'Boiling',
+  'Steaming',
+  'Baking',
+  'Roasting',
+  'Slow cooking',
+  'No-cook / Fresh',
+  'Pan / Stovetop',
+]);
+
+function normalizeFoodNameKey(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function getFoodNameKeys(food: Pick<FoodItem, 'nameEn' | 'nameDe'>): string[] {
+  const keys = [normalizeFoodNameKey(food.nameEn)];
+  const deKey = normalizeFoodNameKey(food.nameDe || '');
+  if (deKey && !keys.includes(deKey)) {
+    keys.push(deKey);
+  }
+  return keys.filter(Boolean);
+}
+
+function getRecipeTitleKeys(recipe: Pick<RecipeItem, 'titleEn' | 'titleDe'>): string[] {
+  const keys = [normalizeFoodNameKey(recipe.titleEn)];
+  const deKey = normalizeFoodNameKey(recipe.titleDe || '');
+  if (deKey && !keys.includes(deKey)) {
+    keys.push(deKey);
+  }
+  return keys.filter(Boolean);
+}
 
 function normalizeCustomFoodList(rawFoods: unknown): FoodItem[] {
   if (!Array.isArray(rawFoods)) return [];
-  return rawFoods.filter(
-    (f): f is FoodItem =>
-      Boolean(f && typeof f === 'object' && typeof (f as FoodItem).id === 'string' && typeof (f as FoodItem).nameEn === 'string')
-  );
+  const seenIds = new Set<string>();
+  const result: FoodItem[] = [];
+
+  for (const raw of rawFoods) {
+    if (!raw || typeof raw !== 'object') continue;
+    const f = raw as FoodItem;
+    if (typeof f.id !== 'string' || !f.id.trim() || typeof f.nameEn !== 'string' || !f.nameEn.trim()) {
+      continue;
+    }
+    if (seenIds.has(f.id)) continue;
+    seenIds.add(f.id);
+
+    const suitableTextures = Array.isArray(f.suitableTextures) && f.suitableTextures.length > 0
+      ? Array.from(new Set(f.suitableTextures.map((t) => normalizeTexture(t))))
+      : (['puree', 'mashed', 'finger_food'] as TextureOption[]);
+    const defaultTexture = normalizeTexture(f.defaultTexture, suitableTextures[0] || 'puree');
+
+    const filteredMethods: CookingMethodGuide[] = Array.isArray(f.cookingMethods)
+      ? f.cookingMethods
+          .filter((cm): cm is CookingMethodGuide => Boolean(cm && typeof cm === 'object'))
+          .map((cm) => ({
+            method: VALID_COOKING_METHODS.has(cm.method) ? cm.method : 'Steaming',
+            approximateTime:
+              typeof cm.approximateTime === 'string' && cm.approximateTime.trim()
+                ? cm.approximateTime
+                : '10–15 min',
+            pieceSizeOrForm:
+              typeof cm.pieceSizeOrForm === 'string'
+                ? cm.pieceSizeOrForm
+                : 'Soft baby-safe pieces',
+            steps: typeof cm.steps === 'string' ? cm.steps : 'Cook until very soft.',
+          }))
+      : [];
+
+    const safeCookingMethods: CookingMethodGuide[] =
+      filteredMethods.length > 0
+        ? filteredMethods
+        : [
+            {
+              method: 'Steaming',
+              approximateTime: '10–15 min',
+              pieceSizeOrForm: 'Soft baby-safe pieces',
+              steps: 'Cook until effortlessly squishable.',
+            },
+          ];
+
+    result.push({
+      ...f,
+      id: f.id.trim(),
+      nameEn: f.nameEn.trim(),
+      nameDe: typeof f.nameDe === 'string' && f.nameDe.trim() ? f.nameDe.trim() : f.nameEn.trim(),
+      category: VALID_FOOD_CATEGORIES.has(f.category) ? f.category : 'Vegetables',
+      fromMonth: typeof f.fromMonth === 'string' ? f.fromMonth : 'From 5–7 months',
+      fromMonthNote: typeof f.fromMonthNote === 'string' ? f.fromMonthNote : '',
+      nutritionalBenefits: typeof f.nutritionalBenefits === 'string' ? f.nutritionalBenefits : '',
+      ironInfo: typeof f.ironInfo === 'string' ? f.ironInfo : '',
+      isGoodIronSource: Boolean(f.isGoodIronSource),
+      allergenStatus: typeof f.allergenStatus === 'string' ? f.allergenStatus : '',
+      isCommonAllergen: Boolean(f.isCommonAllergen),
+      suitableTextures,
+      defaultTexture,
+      preparationSummary: typeof f.preparationSummary === 'string' ? f.preparationSummary : '',
+      cookingMethods: safeCookingMethods,
+      softnessCheck: typeof f.softnessCheck === 'string' ? f.softnessCheck : '',
+      serveAsPuree: typeof f.serveAsPuree === 'string' ? f.serveAsPuree : '',
+      serveShreddedOrMinced:
+        typeof f.serveShreddedOrMinced === 'string' ? f.serveShreddedOrMinced : '',
+      serveAsFingerFood: typeof f.serveAsFingerFood === 'string' ? f.serveAsFingerFood : '',
+      chokingHazards: typeof f.chokingHazards === 'string' ? f.chokingHazards : '',
+      recommendationNote: typeof f.recommendationNote === 'string' ? f.recommendationNote : '',
+      recommendationType:
+        f.recommendationType === 'official_german' ||
+        f.recommendationType === 'practical_suggestion' ||
+        f.recommendationType === 'optional_idea'
+          ? f.recommendationType
+          : 'optional_idea',
+      sources: Array.isArray(f.sources) ? f.sources : [],
+      isCustom: true,
+    });
+  }
+
+  return result;
 }
 
 function normalizeCustomRecipeList(rawRecipes: unknown): RecipeItem[] {
   if (!Array.isArray(rawRecipes)) return [];
-  return rawRecipes
-    .filter(
-      (r): r is RecipeItem =>
-        Boolean(r && typeof r === 'object' && typeof (r as RecipeItem).id === 'string' && typeof (r as RecipeItem).titleEn === 'string')
-    )
-    .map((r) => ({
+  const seenIds = new Set<string>();
+  const result: RecipeItem[] = [];
+
+  for (const raw of rawRecipes) {
+    if (!raw || typeof raw !== 'object') continue;
+    const r = raw as RecipeItem;
+    if (typeof r.id !== 'string' || !r.id.trim() || typeof r.titleEn !== 'string' || !r.titleEn.trim()) {
+      continue;
+    }
+    if (seenIds.has(r.id)) continue;
+    seenIds.add(r.id);
+
+    result.push({
       ...r,
+      id: r.id.trim(),
       isCustom: true,
-      ingredients: Array.isArray(r.ingredients) ? r.ingredients : [],
-      steps: Array.isArray(r.steps) ? r.steps : [],
-      foodIds: Array.isArray(r.foodIds) ? r.foodIds : [],
-      allergenWarnings: Array.isArray(r.allergenWarnings) ? r.allergenWarnings : [],
+      titleEn: r.titleEn.trim(),
+      titleDe: typeof r.titleDe === 'string' && r.titleDe.trim() ? r.titleDe.trim() : r.titleEn.trim(),
+      category: VALID_RECIPE_CATEGORIES.has(r.category) ? r.category : 'Vegetable',
+      defaultTexture: normalizeTexture(r.defaultTexture, 'puree'),
+      ingredients: Array.isArray(r.ingredients) ? r.ingredients.filter((x) => typeof x === 'string') : [],
+      steps: Array.isArray(r.steps) ? r.steps.filter((x) => typeof x === 'string') : [],
+      foodIds: Array.isArray(r.foodIds)
+        ? Array.from(new Set(r.foodIds.filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))))
+        : [],
+      allergenWarnings: Array.isArray(r.allergenWarnings)
+        ? r.allergenWarnings.filter((x) => typeof x === 'string')
+        : [],
       sources: Array.isArray(r.sources) ? r.sources : [],
-    }));
+    });
+  }
+
+  return result;
+}
+
+function sanitizeTrialsList(rawTrials: unknown, fallbackDate: string): FoodTrialEntry[] {
+  if (!Array.isArray(rawTrials)) return [];
+  const seenIds = new Set<string>();
+  const clean: FoodTrialEntry[] = [];
+
+  for (let i = 0; i < rawTrials.length; i += 1) {
+    const raw = rawTrials[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const t = raw as FoodTrialEntry;
+    const id = typeof t.id === 'string' && t.id.trim() ? t.id.trim() : `trial_migrated_${i}`;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const symptoms = normalizeSymptomTags(t.symptoms);
+    clean.push({
+      id,
+      date: sanitizeISODate(t.date, fallbackDate),
+      outcome: normalizeOutcome(t.outcome, 'accepted'),
+      texture: normalizeTexture(t.texture, 'puree'),
+      notes: typeof t.notes === 'string' ? t.notes : '',
+      symptoms: symptoms.length > 0 ? symptoms : undefined,
+      fromCalendarEntryId:
+        typeof t.fromCalendarEntryId === 'string' && t.fromCalendarEntryId.trim()
+          ? t.fromCalendarEntryId.trim()
+          : undefined,
+    });
+  }
+
+  return clean.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function getAllergensForEntry(
+  entry: CalendarEntry,
+  foodMap: ReadonlyMap<string, FoodItem>,
+  customRecipes?: RecipeItem[]
+): Set<string> {
+  const result = new Set<string>();
+  if (entry.allergenId) {
+    result.add(entry.allergenId);
+  }
+  for (const fId of getTargetFoodIdsForEntry(entry, customRecipes)) {
+    const food = foodMap.get(fId);
+    if (food?.isCommonAllergen && food.allergenId) {
+      result.add(food.allergenId);
+    }
+  }
+  return result;
+}
+
+/**
+ * Reconciles allergenTracking against current tolerated trials and completed calendar
+ * exposures so editing/undoing/deleting/changing an entry's outcome or food keeps
+ * allergen badges & rotation dates accurate without losing parent notes.
+ */
+export function reconcileAllergenTracking(
+  allergenTracking: Record<string, AllergenTracking>,
+  foodTracking: Record<string, FoodTrackingRecord>,
+  calendarEntries: CalendarEntry[],
+  allFoods: FoodItem[],
+  customRecipes?: RecipeItem[],
+  affectedAllergenIds?: Iterable<string>
+): Record<string, AllergenTracking> {
+  const affectedSet = affectedAllergenIds ? new Set(affectedAllergenIds) : null;
+  const foodById = new Map(allFoods.map((f) => [f.id, f]));
+  const datesByAllergen = new Map<string, Set<string>>();
+
+  const addDate = (allergenId: string, date: string) => {
+    if (!isValidISODate(date)) return;
+    let set = datesByAllergen.get(allergenId);
+    if (!set) {
+      set = new Set<string>();
+      datesByAllergen.set(allergenId, set);
+    }
+    set.add(date);
+  };
+
+  for (const food of allFoods) {
+    if (!food.isCommonAllergen || !food.allergenId) continue;
+    const rec = foodTracking[food.id];
+    if (!rec || !Array.isArray(rec.trials)) continue;
+    for (const trial of rec.trials) {
+      if (
+        trial &&
+        trial.outcome !== 'not_offered' &&
+        trial.outcome !== 'possible_reaction' &&
+        trial.outcome !== 'refused'
+      ) {
+        addDate(food.allergenId, trial.date);
+      }
+    }
+  }
+
+  for (const entry of calendarEntries) {
+    if (
+      !entry ||
+      entry.skipped ||
+      !entry.completed ||
+      entry.outcome === 'possible_reaction' ||
+      entry.outcome === 'refused'
+    ) {
+      continue;
+    }
+    for (const aId of getAllergensForEntry(entry, foodById, customRecipes)) {
+      addDate(aId, entry.date);
+    }
+  }
+
+  const next: Record<string, AllergenTracking> = { ...allergenTracking };
+  const allKeys = new Set<string>([
+    ...Object.keys(next),
+    ...datesByAllergen.keys(),
+    ...(affectedSet ?? []),
+  ]);
+
+  for (const aId of allKeys) {
+    const cur: AllergenTracking = next[aId] || {
+      allergenId: aId,
+      introduced: false,
+      toleratedRegularly: false,
+      notes: '',
+    };
+    const dates = Array.from(datesByAllergen.get(aId) || []).sort();
+
+    if (dates.length > 0) {
+      const earliest = dates[0];
+      const latest = dates[dates.length - 1];
+      next[aId] = {
+        ...cur,
+        allergenId: aId,
+        introduced: true,
+        firstIntroducedDate:
+          affectedSet && affectedSet.has(aId)
+            ? earliest
+            : cur.firstIntroducedDate && isValidISODate(cur.firstIntroducedDate) && cur.firstIntroducedDate < earliest
+            ? cur.firstIntroducedDate
+            : earliest,
+        lastOfferedDate:
+          affectedSet && affectedSet.has(aId)
+            ? latest
+            : cur.lastOfferedDate && isValidISODate(cur.lastOfferedDate) && cur.lastOfferedDate > latest
+            ? cur.lastOfferedDate
+            : latest,
+      };
+    } else if (affectedSet && affectedSet.has(aId)) {
+      // Last tolerated calendar/food exposure for this allergen was undone, deleted, or marked reaction/refused
+      next[aId] = {
+        ...cur,
+        allergenId: aId,
+        introduced: false,
+        firstIntroducedDate: undefined,
+        lastOfferedDate: undefined,
+        toleratedRegularly: false,
+      };
+    }
+  }
+
+  return next;
 }
 
 /**
@@ -73,70 +397,125 @@ export function normalizeAndMigrateAppState(
   fallbackBase?: AppState
 ): AppState {
   const base = fallbackBase ?? createFreshAppState();
+  const todayIso = toISODate(new Date());
   const customFoods = normalizeCustomFoodList(parsed.customFoods);
   const customRecipes = normalizeCustomRecipeList(parsed.customRecipes);
+  const combinedFoods = [...INITIAL_FOODS, ...customFoods];
+  const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
 
   const emptyTracking = createEmptyFoodTracking(customFoods);
-  const mergedFoodTracking: Record<string, FoodTrackingRecord> = {
+  let mergedFoodTracking: Record<string, FoodTrackingRecord> = {
     ...emptyTracking,
   };
   for (const [k, v] of Object.entries(parsed.foodTracking || {})) {
     if (v && typeof v === 'object') {
       mergedFoodTracking[k] = {
-        foodId: v.foodId || k,
+        foodId: typeof v.foodId === 'string' && v.foodId.trim() ? v.foodId.trim() : k,
         introduced: Boolean(v.introduced),
         initialBaselineCount: Number.isFinite(v.initialBaselineCount)
-          ? v.initialBaselineCount
+          ? Math.max(0, v.initialBaselineCount)
           : 0,
-        trials: Array.isArray(v.trials) ? v.trials : [],
-        customNotes: v.customNotes ?? '',
+        trials: sanitizeTrialsList(v.trials, todayIso),
+        customNotes: typeof v.customNotes === 'string' ? v.customNotes : '',
       };
     }
   }
 
-  const mergedAllergens: Record<string, AllergenTracking> = {
+  let mergedAllergens: Record<string, AllergenTracking> = {
     ...createEmptyAllergenTracking(),
   };
   for (const [k, v] of Object.entries(parsed.allergenTracking || {})) {
     if (v && typeof v === 'object') {
+      const firstDate = isValidISODate(v.firstIntroducedDate)
+        ? v.firstIntroducedDate
+        : undefined;
+      const lastDate = isValidISODate(v.lastOfferedDate)
+        ? v.lastOfferedDate
+        : undefined;
+      const normalizedLast =
+        firstDate && lastDate && lastDate < firstDate ? firstDate : lastDate;
       mergedAllergens[k] = {
-        allergenId: v.allergenId || k,
+        allergenId: typeof v.allergenId === 'string' && v.allergenId.trim() ? v.allergenId.trim() : k,
         introduced: Boolean(v.introduced),
-        firstIntroducedDate: v.firstIntroducedDate,
-        lastOfferedDate: v.lastOfferedDate,
+        firstIntroducedDate: firstDate,
+        lastOfferedDate: normalizedLast,
         toleratedRegularly: Boolean(v.toleratedRegularly),
-        notes: v.notes ?? '',
+        notes: typeof v.notes === 'string' ? v.notes : '',
       };
     }
   }
 
-  const normalizeEntries = (entries: CalendarEntry[]): CalendarEntry[] =>
-    entries
-      .filter(
-        (e): e is CalendarEntry =>
-          Boolean(e && typeof e === 'object' && typeof e.id === 'string' && typeof e.date === 'string')
-      )
-      .map((e) => ({
-        ...e,
-        mealSlot: normalizeMealSlot(e.mealSlot),
-        notes: e.notes ?? '',
-        completed: Boolean(e.completed),
-        skipped: Boolean(e.skipped),
-        outcome: e.outcome || 'not_offered',
-      }));
+  const normalizeEntries = (entries: CalendarEntry[]): CalendarEntry[] => {
+    const seenIds = new Set<string>();
+    const clean: CalendarEntry[] = [];
+    for (const raw of entries) {
+      if (!raw || typeof raw !== 'object') continue;
+      if (typeof raw.id !== 'string' || !raw.id.trim() || typeof raw.date !== 'string') continue;
+      if (seenIds.has(raw.id)) continue;
+      seenIds.add(raw.id);
 
+      const cleanFoodIds = Array.isArray(raw.foodIds)
+        ? Array.from(
+            new Set(
+              raw.foodIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+            )
+          )
+        : undefined;
+      const primaryFoodId =
+        typeof raw.foodId === 'string' && raw.foodId.trim()
+          ? raw.foodId.trim()
+          : cleanFoodIds?.[0];
+      const normalizedOutcome = normalizeOutcome(raw.outcome, 'not_offered');
+      const normalizedSymptoms = normalizeSymptomTags(raw.symptoms);
+
+      clean.push({
+        ...raw,
+        id: raw.id.trim(),
+        date: sanitizeISODate(raw.date, todayIso),
+        mealSlot: normalizeMealSlot(raw.mealSlot),
+        foodId: primaryFoodId,
+        foodIds: cleanFoodIds && cleanFoodIds.length > 0 ? cleanFoodIds : primaryFoodId ? [primaryFoodId] : undefined,
+        texture: normalizeTexture(raw.texture, 'puree'),
+        notes: typeof raw.notes === 'string' ? raw.notes : '',
+        completed:
+          typeof raw.completed === 'boolean'
+            ? raw.completed
+            : Boolean(!raw.skipped && normalizedOutcome !== 'not_offered'),
+        skipped: Boolean(raw.skipped),
+        outcome: normalizedOutcome,
+        symptoms: normalizedSymptoms.length > 0 ? normalizedSymptoms : undefined,
+        recommendationType:
+          raw.recommendationType === 'official_german' ||
+          raw.recommendationType === 'practical_suggestion' ||
+          raw.recommendationType === 'optional_idea'
+            ? raw.recommendationType
+            : 'practical_suggestion',
+      });
+    }
+    return clean;
+  };
+
+  const rawDob = parsed.profile?.dateOfBirth;
   const normalizedProfile: BabyProfile = {
-    name: parsed.profile?.name?.trim() || 'Baby',
-    dateOfBirth: parsed.profile?.dateOfBirth || base.profile.dateOfBirth,
+    name: typeof parsed.profile?.name === 'string' && parsed.profile.name.trim()
+      ? parsed.profile.name.trim()
+      : 'Baby',
+    dateOfBirth: isValidISODate(rawDob) ? rawDob : base.profile.dateOfBirth,
     mainMilkSource: normalizeMilkSource(parsed.profile?.mainMilkSource),
     feedingApproach: normalizeFeedingApproach(parsed.profile?.feedingApproach),
     goal: normalizeFeedingGoal(parsed.profile?.goal),
   };
 
   const defaultNotificationSettings: DailyNotificationSettings = {
-    enabled: parsed.notificationSettings?.enabled ?? false,
-    time: parsed.notificationSettings?.time || '11:00',
-    lastNotifiedDate: parsed.notificationSettings?.lastNotifiedDate,
+    enabled: Boolean(parsed.notificationSettings?.enabled),
+    time:
+      typeof parsed.notificationSettings?.time === 'string' &&
+      /^\d{2}:\d{2}$/.test(parsed.notificationSettings.time)
+        ? parsed.notificationSettings.time
+        : '11:00',
+    lastNotifiedDate: isValidISODate(parsed.notificationSettings?.lastNotifiedDate)
+      ? parsed.notificationSettings?.lastNotifiedDate
+      : undefined,
   };
 
   const isLegacyV1 = !parsed.version || parsed.version < 2;
@@ -144,6 +523,67 @@ export function normalizeAndMigrateAppState(
     isLegacyV1 || !Array.isArray(parsed.calendarEntries)
       ? base.calendarEntries
       : normalizeEntries(parsed.calendarEntries);
+
+  // Repair any missing foodTracking trials for completed/logged calendar entries
+  for (const entry of calendarEntries) {
+    if (!entry.skipped && (entry.completed || entry.outcome !== 'not_offered')) {
+      mergedFoodTracking = syncTrialForEntry(
+        mergedFoodTracking,
+        entry,
+        true,
+        customRecipes
+      );
+    }
+  }
+
+  // Reconcile allergen dates across completed calendar meals & food trials without wiping manual marks
+  mergedAllergens = reconcileAllergenTracking(
+    mergedAllergens,
+    mergedFoodTracking,
+    calendarEntries,
+    combinedFoods,
+    customRecipes
+  );
+
+  // Guard shopping list items safely
+  const rawShopping = Array.isArray(parsed.shoppingList) ? parsed.shoppingList : [];
+  const seenShopIds = new Set<string>();
+  const cleanShopping: ShoppingItem[] = [];
+  for (let i = 0; i < rawShopping.length; i += 1) {
+    const raw = rawShopping[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as ShoppingItem;
+    if (typeof item.name !== 'string' || !item.name.trim()) continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `shop_mig_${i}`;
+    if (seenShopIds.has(id)) continue;
+    seenShopIds.add(id);
+    cleanShopping.push({
+      id,
+      name: item.name.trim(),
+      quantity: typeof item.quantity === 'string' && item.quantity.trim() ? item.quantity.trim() : undefined,
+      category: VALID_SHOPPING_CATEGORIES.has(item.category) ? item.category : 'Other',
+      foodId: typeof item.foodId === 'string' && item.foodId.trim() ? item.foodId.trim() : undefined,
+      checked: Boolean(item.checked),
+      addedAt: sanitizeISODate(item.addedAt, todayIso),
+    });
+  }
+
+  const rawMilkDates = Array.isArray(parsed.milkOnlyDates) ? parsed.milkOnlyDates : [];
+  const cleanMilkDates = Array.from(new Set(rawMilkDates.filter((d) => isValidISODate(d))));
+
+  const rawFavIds = Array.isArray(parsed.favoriteRecipeIds) ? parsed.favoriteRecipeIds : [];
+  const cleanFavIds = Array.from(
+    new Set(rawFavIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim())))
+  );
+
+  const clearedRaw = parsed.pediatricianAdvice?.clearedToIntroduce;
+  const clearedToIntroduce: PediatricianAdvice['clearedToIntroduce'] =
+    clearedRaw === 'pending' ||
+    clearedRaw === 'yes_at_home' ||
+    clearedRaw === 'yes_supervised' ||
+    clearedRaw === 'deferred'
+      ? clearedRaw
+      : 'pending';
 
   return {
     ...base,
@@ -158,20 +598,25 @@ export function normalizeAndMigrateAppState(
     foodTracking: mergedFoodTracking,
     allergenTracking: mergedAllergens,
     pediatricianAdvice: {
-      peanutAdviceNotes: parsed.pediatricianAdvice?.peanutAdviceNotes ?? '',
-      discussedDate: parsed.pediatricianAdvice?.discussedDate ?? '',
-      clinicianName: parsed.pediatricianAdvice?.clinicianName ?? '',
-      clearedToIntroduce: parsed.pediatricianAdvice?.clearedToIntroduce || 'pending',
+      peanutAdviceNotes:
+        typeof parsed.pediatricianAdvice?.peanutAdviceNotes === 'string'
+          ? parsed.pediatricianAdvice.peanutAdviceNotes
+          : '',
+      discussedDate:
+        typeof parsed.pediatricianAdvice?.discussedDate === 'string'
+          ? parsed.pediatricianAdvice.discussedDate
+          : '',
+      clinicianName:
+        typeof parsed.pediatricianAdvice?.clinicianName === 'string'
+          ? parsed.pediatricianAdvice.clinicianName
+          : '',
+      clearedToIntroduce,
     },
     customFoods,
     customRecipes,
-    shoppingList: Array.isArray(parsed.shoppingList) ? parsed.shoppingList : [],
-    milkOnlyDates: Array.isArray(parsed.milkOnlyDates)
-      ? Array.from(new Set(parsed.milkOnlyDates))
-      : [],
-    favoriteRecipeIds: Array.isArray(parsed.favoriteRecipeIds)
-      ? Array.from(new Set(parsed.favoriteRecipeIds))
-      : [],
+    shoppingList: cleanShopping,
+    milkOnlyDates: cleanMilkDates,
+    favoriteRecipeIds: cleanFavIds,
     notificationSettings: defaultNotificationSettings,
   };
 }
@@ -196,24 +641,39 @@ export function mergeCaregiverStates(
   const local = normalizeAndMigrateAppState(localRaw);
   const incoming = normalizeAndMigrateAppState(incomingRaw);
 
-  // Custom foods
+  // Custom foods (deduplicate by ID or normalized English/German name)
   const foodById = new Map<string, FoodItem>();
-  for (const f of local.customFoods) foodById.set(f.id, f);
+  const existingFoodNames = new Set<string>();
+  for (const f of INITIAL_FOODS) {
+    for (const k of getFoodNameKeys(f)) existingFoodNames.add(k);
+  }
+  for (const f of local.customFoods) {
+    foodById.set(f.id, f);
+    for (const k of getFoodNameKeys(f)) existingFoodNames.add(k);
+  }
   let addedFoods = 0;
   for (const f of incoming.customFoods) {
-    if (!foodById.has(f.id)) {
+    const nameKeys = getFoodNameKeys(f);
+    if (!foodById.has(f.id) && !nameKeys.some((k) => existingFoodNames.has(k))) {
       foodById.set(f.id, f);
+      for (const k of nameKeys) existingFoodNames.add(k);
       addedFoods += 1;
     }
   }
 
-  // Custom recipes
+  // Custom recipes (deduplicate by ID or normalized English/German title)
   const recipeById = new Map<string, RecipeItem>();
-  for (const r of local.customRecipes || []) recipeById.set(r.id, r);
+  const existingRecipeTitles = new Set<string>();
+  for (const r of local.customRecipes || []) {
+    recipeById.set(r.id, r);
+    for (const k of getRecipeTitleKeys(r)) existingRecipeTitles.add(k);
+  }
   let addedRecipes = 0;
   for (const r of incoming.customRecipes || []) {
-    if (!recipeById.has(r.id)) {
+    const titleKeys = getRecipeTitleKeys(r);
+    if (!recipeById.has(r.id) && !titleKeys.some((k) => existingRecipeTitles.has(k))) {
       recipeById.set(r.id, { ...r, isCustom: true });
+      for (const k of titleKeys) existingRecipeTitles.add(k);
       addedRecipes += 1;
     }
   }
@@ -355,15 +815,33 @@ export function mergeCaregiverStates(
     addedShopping += 1;
   }
 
+  const mergedCustomFoods = Array.from(foodById.values());
+  const mergedCustomRecipes = Array.from(recipeById.values());
+  const mergedEntries = Array.from(mergedEntriesMap.values()).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+  const reconciledTracking = mergedEntries.reduce(
+    (acc, entry) =>
+      !entry.skipped && (entry.completed || entry.outcome !== 'not_offered')
+        ? syncTrialForEntry(acc, entry, true, mergedCustomRecipes)
+        : acc,
+    mergedTracking
+  );
+  const reconciledAllergens = reconcileAllergenTracking(
+    mergedAllergens,
+    reconciledTracking,
+    mergedEntries,
+    [...INITIAL_FOODS, ...mergedCustomFoods],
+    mergedCustomRecipes
+  );
+
   const merged: AppState = {
     ...local,
-    calendarEntries: Array.from(mergedEntriesMap.values()).sort((a, b) =>
-      a.date.localeCompare(b.date)
-    ),
-    foodTracking: mergedTracking,
-    allergenTracking: mergedAllergens,
-    customFoods: Array.from(foodById.values()),
-    customRecipes: Array.from(recipeById.values()),
+    calendarEntries: mergedEntries,
+    foodTracking: reconciledTracking,
+    allergenTracking: reconciledAllergens,
+    customFoods: mergedCustomFoods,
+    customRecipes: mergedCustomRecipes,
     shoppingList: mergedShopping,
     milkOnlyDates: Array.from(
       new Set([...(local.milkOnlyDates || []), ...(incoming.milkOnlyDates || [])])
@@ -398,27 +876,76 @@ export function mergeCaregiverStates(
 
 const RESET_EPOCH_KEY = 'beikostzeit_reset_epoch_20261202';
 
-function loadInitialState(): AppState {
+function hasRecognizableAppStateShape(parsed: unknown): parsed is AppState {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  return Boolean(
+    (obj.profile && typeof obj.profile === 'object') ||
+      Array.isArray(obj.calendarEntries) ||
+      (obj.foodTracking && typeof obj.foodTracking === 'object') ||
+      (obj.allergenTracking && typeof obj.allergenTracking === 'object') ||
+      Array.isArray(obj.customFoods) ||
+      Array.isArray(obj.customRecipes) ||
+      Array.isArray(obj.shoppingList)
+  );
+}
+
+function loadInitialState(): { state: AppState; warning: string | null } {
   try {
     if (typeof localStorage === 'undefined') {
-      return createFreshAppState();
-    }
-    if (!localStorage.getItem(RESET_EPOCH_KEY)) {
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.setItem(RESET_EPOCH_KEY, '1');
-      return createFreshAppState();
+      return { state: createFreshAppState(), warning: null };
     }
     const raw = localStorage.getItem(STORAGE_KEY);
+    if (!localStorage.getItem(RESET_EPOCH_KEY)) {
+      // Only clear legacy pre-release demo payload; preserve already-onboarded v4 user data
+      let preserveUserV4 = false;
+      if (raw) {
+        try {
+          const candidate = JSON.parse(raw) as Partial<AppState>;
+          if (candidate && Number(candidate.version) >= 4 && candidate.onboardingCompleted === true) {
+            preserveUserV4 = true;
+          }
+        } catch {
+          preserveUserV4 = false;
+        }
+      }
+      localStorage.setItem(RESET_EPOCH_KEY, '1');
+      if (!preserveUserV4) {
+        localStorage.removeItem(STORAGE_KEY);
+        return { state: createFreshAppState(), warning: null };
+      }
+    }
     if (!raw) {
-      return createFreshAppState();
+      return { state: createFreshAppState(), warning: null };
     }
-    const parsed = JSON.parse(raw) as AppState;
-    if (!parsed || !parsed.profile || !Array.isArray(parsed.calendarEntries)) {
-      return createFreshAppState();
+    const parsed = JSON.parse(raw);
+    if (!hasRecognizableAppStateShape(parsed)) {
+      try {
+        localStorage.setItem(CORRUPT_BACKUP_KEY, raw);
+      } catch {
+        // Ignore storage errors while quarantining
+      }
+      return {
+        state: createFreshAppState(),
+        warning:
+          'Saved browser data had an unexpected format and was quarantined. Import a JSON backup in Profile & History if needed.',
+      };
     }
-    return normalizeAndMigrateAppState(parsed);
+    return { state: normalizeAndMigrateAppState(parsed), warning: null };
   } catch {
-    return createFreshAppState();
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        localStorage.setItem(CORRUPT_BACKUP_KEY, raw);
+      }
+    } catch {
+      // Ignore storage errors while quarantining
+    }
+    return {
+      state: createFreshAppState(),
+      warning:
+        'Saved browser data could not be read and was backed up internally before starting clean. Import a JSON backup in Profile & History to restore records.',
+    };
   }
 }
 
@@ -434,6 +961,17 @@ function getTargetFoodIdsForEntry(
     if (recipe) return recipe.foodIds;
   }
   return entry.foodId ? [entry.foodId] : [];
+}
+
+function isQualifyingIntroOutcome(outcome: MealReactionOutcome): boolean {
+  return (
+    outcome === 'loved' ||
+    outcome === 'accepted' ||
+    outcome === 'mouthed' ||
+    outcome === 'disliked' ||
+    outcome === 'gagged' ||
+    outcome === 'coughed'
+  );
 }
 
 export function syncTrialForEntry(
@@ -457,6 +995,14 @@ export function syncTrialForEntry(
     };
 
     const filteredTrials = existing.trials.filter((t) => t.fromCalendarEntryId !== entry.id);
+    const hadTrialForEntry = filteredTrials.length < existing.trials.length;
+    const hasRemainingQualifyingTrial = filteredTrials.some((t) =>
+      isQualifyingIntroOutcome(t.outcome)
+    );
+    const baseIntroduced =
+      hadTrialForEntry && (existing.initialBaselineCount || 0) === 0
+        ? hasRemainingQualifyingTrial
+        : existing.introduced;
 
     if (shouldExist && !entry.skipped && entry.outcome !== 'not_offered') {
       const newTrial: FoodTrialEntry = {
@@ -470,17 +1016,12 @@ export function syncTrialForEntry(
       };
       const nextTrials = [...filteredTrials, newTrial].sort((a, b) => a.date.localeCompare(b.date));
       const wasAcceptedOrTried =
-        entry.completed ||
-        entry.outcome === 'loved' ||
-        entry.outcome === 'accepted' ||
-        entry.outcome === 'mouthed' ||
-        entry.outcome === 'disliked' ||
-        entry.outcome === 'gagged' ||
-        entry.outcome === 'coughed';
+        (entry.completed && entry.outcome !== 'possible_reaction' && entry.outcome !== 'refused') ||
+        isQualifyingIntroOutcome(entry.outcome);
 
       updated[fId] = {
         ...existing,
-        introduced: existing.introduced || wasAcceptedOrTried,
+        introduced: baseIntroduced || wasAcceptedOrTried,
         trials: nextTrials,
       };
     } else if (shouldExist && entry.completed && !entry.skipped) {
@@ -502,6 +1043,7 @@ export function syncTrialForEntry(
     } else {
       updated[fId] = {
         ...existing,
+        introduced: baseIntroduced,
         trials: filteredTrials,
       };
     }
@@ -544,10 +1086,9 @@ function autoCheckShoppingListForEntry(
   return changed ? next : shoppingList;
 }
 
-const SAVE_DEBOUNCE_MS = 250;
-
 function persistAppStateNow(nextState: AppState): string | null {
   try {
+    if (typeof localStorage === 'undefined') return null;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
     return null;
   } catch (err) {
@@ -561,68 +1102,79 @@ function persistAppStateNow(nextState: AppState): string | null {
 }
 
 export function useAppState() {
-  const [state, setState] = useState<AppState>(() => loadInitialState());
-  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const initialBoot = useMemo(() => loadInitialState(), []);
+  const [state, setState] = useState<AppState>(() => initialBoot.state);
+  const [storageWarning, setStorageWarning] = useState<string | null>(initialBoot.warning);
   const latestStateRef = useRef<AppState>(state);
   const latestShoppingListRef = useRef<ShoppingItem[]>(state.shoppingList || []);
+  const latestFoodsRef = useRef<FoodItem[]>([...INITIAL_FOODS, ...state.customFoods]);
+  const latestRecipesRef = useRef<RecipeItem[]>(mergeRecipes(state.customRecipes));
   const isFirstRenderRef = useRef(true);
-  const hasPendingSaveRef = useRef(false);
-  const saveTimerRef = useRef<number | null>(null);
+  const lastPersistedJsonRef = useRef<string | null>(null);
 
   latestStateRef.current = state;
   latestShoppingListRef.current = state.shoppingList || [];
+  latestFoodsRef.current = [...INITIAL_FOODS, ...state.customFoods];
+  latestRecipesRef.current = mergeRecipes(state.customRecipes);
 
   const runPersist = useCallback((target: AppState) => {
+    const serialized = JSON.stringify(target);
+    if (serialized === lastPersistedJsonRef.current) {
+      return null;
+    }
     const errMsg = persistAppStateNow(target);
     if (errMsg) {
       setStorageWarning(errMsg);
     } else {
-      setStorageWarning((prev) => (prev ? null : prev));
+      lastPersistedJsonRef.current = serialized;
+      setStorageWarning((prev) =>
+        prev && prev.includes('quarantined') ? prev : null
+      );
     }
     return errMsg;
   }, []);
 
   const flushPendingSave = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (hasPendingSaveRef.current) {
-      hasPendingSaveRef.current = false;
-      runPersist(latestStateRef.current);
-    }
+    runPersist(latestStateRef.current);
   }, [runPersist]);
 
+  // Persist every committed state change immediately so swiping/closing PWA never loses a 250ms debounce
   useEffect(() => {
     if (isFirstRenderRef.current) {
       isFirstRenderRef.current = false;
       return;
     }
-    hasPendingSaveRef.current = true;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-    }
-    saveTimerRef.current = window.setTimeout(() => {
-      saveTimerRef.current = null;
-      if (hasPendingSaveRef.current) {
-        hasPendingSaveRef.current = false;
-        runPersist(latestStateRef.current);
-      }
-    }, SAVE_DEBOUNCE_MS);
+    runPersist(state);
   }, [state, runPersist]);
 
+  // Flush on background/unload AND sync updates across multiple open tabs/windows
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         flushPendingSave();
       }
     };
+    const handleStorageEvent = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY || !e.newValue) return;
+      if (e.newValue === lastPersistedJsonRef.current) return;
+      try {
+        const parsed = JSON.parse(e.newValue);
+        if (!hasRecognizableAppStateShape(parsed)) return;
+        const migrated = normalizeAndMigrateAppState(parsed);
+        lastPersistedJsonRef.current = e.newValue;
+        setState(migrated);
+      } catch {
+        // Ignore invalid cross-tab storage writes
+      }
+    };
     window.addEventListener('beforeunload', flushPendingSave);
     window.addEventListener('pagehide', flushPendingSave);
+    window.addEventListener('storage', handleStorageEvent);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('beforeunload', flushPendingSave);
       window.removeEventListener('pagehide', flushPendingSave);
+      window.removeEventListener('storage', handleStorageEvent);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       flushPendingSave();
     };
@@ -667,15 +1219,18 @@ export function useAppState() {
       }
     ) => {
       const todayIso = toISODate(new Date());
-      const normalizedProfile: BabyProfile = {
-        ...profile,
-        name: profile.name.trim() || 'Baby',
-        mainMilkSource: normalizeMilkSource(profile.mainMilkSource),
-        feedingApproach: normalizeFeedingApproach(profile.feedingApproach),
-        goal: normalizeFeedingGoal(profile.goal),
-      };
 
       setState((prev) => {
+        const normalizedProfile: BabyProfile = {
+          ...profile,
+          name: profile.name.trim() || 'Baby',
+          dateOfBirth: isValidISODate(profile.dateOfBirth)
+            ? profile.dateOfBirth
+            : prev.profile.dateOfBirth,
+          mainMilkSource: normalizeMilkSource(profile.mainMilkSource),
+          feedingApproach: normalizeFeedingApproach(profile.feedingApproach),
+          goal: normalizeFeedingGoal(profile.goal),
+        };
         const approachChanged =
           normalizeFeedingApproach(prev.profile.feedingApproach) !==
           normalizedProfile.feedingApproach;
@@ -757,7 +1312,9 @@ export function useAppState() {
         const nextProfile: BabyProfile = opts.hasProfile
           ? {
               name: opts.nickname?.trim() || 'Baby',
-              dateOfBirth: opts.dateOfBirth || prev.profile.dateOfBirth,
+              dateOfBirth: isValidISODate(opts.dateOfBirth)
+                ? opts.dateOfBirth
+                : prev.profile.dateOfBirth,
               mainMilkSource: normalizeMilkSource(
                 opts.mainMilkSource || prev.profile.mainMilkSource
               ),
@@ -808,11 +1365,10 @@ export function useAppState() {
 
   const toggleEntryCompleted = useCallback((entryId: string) => {
     setState((prev) => {
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+      const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
       let nextTracking = prev.foodTracking;
-      let nextAllergenTracking = prev.allergenTracking;
-      const foodMap = new Map(
-        [...INITIAL_FOODS, ...prev.customFoods].map((f) => [f.id, f])
-      );
+      const touchedAllergens = new Set<string>();
 
       const calendarEntries = prev.calendarEntries.map((entry) => {
         if (entry.id !== entryId) return entry;
@@ -820,7 +1376,7 @@ export function useAppState() {
         const nextOutcome: MealReactionOutcome =
           nextCompleted && entry.outcome === 'not_offered'
             ? 'accepted'
-            : !nextCompleted && entry.outcome === 'accepted'
+            : !nextCompleted
             ? 'not_offered'
             : entry.outcome;
         const updatedEntry: CalendarEntry = {
@@ -835,43 +1391,23 @@ export function useAppState() {
           nextCompleted,
           prev.customRecipes
         );
-        if (nextCompleted && nextOutcome !== 'possible_reaction' && nextOutcome !== 'refused') {
-          const allergenIds = new Set<string>();
-          if (updatedEntry.allergenId) allergenIds.add(updatedEntry.allergenId);
-          for (const fId of getTargetFoodIdsForEntry(updatedEntry, prev.customRecipes)) {
-            const food = foodMap.get(fId);
-            if (food?.isCommonAllergen && food.allergenId) {
-              allergenIds.add(food.allergenId);
-            }
-          }
-          for (const allergenId of allergenIds) {
-            const cur = nextAllergenTracking[allergenId] || {
-              allergenId,
-              introduced: false,
-              toleratedRegularly: false,
-              notes: '',
-            };
-            const latestOffered =
-              !cur.lastOfferedDate || updatedEntry.date > cur.lastOfferedDate
-                ? updatedEntry.date
-                : cur.lastOfferedDate;
-            const earliestIntro =
-              !cur.firstIntroducedDate || updatedEntry.date < cur.firstIntroducedDate
-                ? updatedEntry.date
-                : cur.firstIntroducedDate;
-            nextAllergenTracking = {
-              ...nextAllergenTracking,
-              [allergenId]: {
-                ...cur,
-                introduced: true,
-                firstIntroducedDate: earliestIntro,
-                lastOfferedDate: latestOffered,
-              },
-            };
-          }
+        for (const aId of getAllergensForEntry(updatedEntry, foodMap, prev.customRecipes)) {
+          touchedAllergens.add(aId);
         }
         return updatedEntry;
       });
+
+      const nextAllergenTracking =
+        touchedAllergens.size > 0
+          ? reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextTracking,
+              calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touchedAllergens
+            )
+          : prev.allergenTracking;
 
       const toggledTarget = calendarEntries.find((e) => e.id === entryId);
       const nextShoppingList =
@@ -896,11 +1432,10 @@ export function useAppState() {
 
   const updateEntryOutcome = useCallback((entryId: string, outcome: MealReactionOutcome) => {
     setState((prev) => {
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+      const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
       let nextTracking = prev.foodTracking;
-      let nextAllergenTracking = prev.allergenTracking;
-      const foodMap = new Map(
-        [...INITIAL_FOODS, ...prev.customFoods].map((f) => [f.id, f])
-      );
+      const touchedAllergens = new Set<string>();
 
       const calendarEntries = prev.calendarEntries.map((entry) => {
         if (entry.id !== entryId) return entry;
@@ -917,44 +1452,23 @@ export function useAppState() {
           shouldComplete,
           prev.customRecipes
         );
-
-        if (shouldComplete && outcome !== 'possible_reaction' && outcome !== 'refused') {
-          const allergenIds = new Set<string>();
-          if (updatedEntry.allergenId) allergenIds.add(updatedEntry.allergenId);
-          for (const fId of getTargetFoodIdsForEntry(updatedEntry, prev.customRecipes)) {
-            const food = foodMap.get(fId);
-            if (food?.isCommonAllergen && food.allergenId) {
-              allergenIds.add(food.allergenId);
-            }
-          }
-          for (const allergenId of allergenIds) {
-            const cur = nextAllergenTracking[allergenId] || {
-              allergenId,
-              introduced: false,
-              toleratedRegularly: false,
-              notes: '',
-            };
-            const latestOffered =
-              !cur.lastOfferedDate || updatedEntry.date > cur.lastOfferedDate
-                ? updatedEntry.date
-                : cur.lastOfferedDate;
-            const earliestIntro =
-              !cur.firstIntroducedDate || updatedEntry.date < cur.firstIntroducedDate
-                ? updatedEntry.date
-                : cur.firstIntroducedDate;
-            nextAllergenTracking = {
-              ...nextAllergenTracking,
-              [allergenId]: {
-                ...cur,
-                introduced: true,
-                firstIntroducedDate: earliestIntro,
-                lastOfferedDate: latestOffered,
-              },
-            };
-          }
+        for (const aId of getAllergensForEntry(updatedEntry, foodMap, prev.customRecipes)) {
+          touchedAllergens.add(aId);
         }
         return updatedEntry;
       });
+
+      const nextAllergenTracking =
+        touchedAllergens.size > 0
+          ? reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextTracking,
+              calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touchedAllergens
+            )
+          : prev.allergenTracking;
 
       const updatedTarget = calendarEntries.find((e) => e.id === entryId);
       const nextShoppingList =
@@ -1031,7 +1545,11 @@ export function useAppState() {
 
   const updateEntrySymptoms = useCallback((entryId: string, symptoms: SymptomTag[]) => {
     setState((prev) => {
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+      const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
       let nextTracking = prev.foodTracking;
+      const touchedAllergens = new Set<string>();
+
       const calendarEntries = prev.calendarEntries.map((entry) => {
         if (entry.id !== entryId) return entry;
         const nextOutcome: MealReactionOutcome =
@@ -1051,10 +1569,31 @@ export function useAppState() {
             true,
             prev.customRecipes
           );
+          for (const aId of getAllergensForEntry(updated, foodMap, prev.customRecipes)) {
+            touchedAllergens.add(aId);
+          }
         }
         return updated;
       });
-      return { ...prev, calendarEntries, foodTracking: nextTracking };
+
+      const nextAllergenTracking =
+        touchedAllergens.size > 0
+          ? reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextTracking,
+              calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touchedAllergens
+            )
+          : prev.allergenTracking;
+
+      return {
+        ...prev,
+        calendarEntries,
+        foodTracking: nextTracking,
+        allergenTracking: nextAllergenTracking,
+      };
     });
   }, []);
 
@@ -1074,16 +1613,15 @@ export function useAppState() {
       }
     ) => {
       setState((prev) => {
+        const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+        const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
         let nextTracking = prev.foodTracking;
+        const touchedAllergens = new Set<string>();
+
         const calendarEntries = prev.calendarEntries.map((entry) => {
           if (entry.id !== entryId) return entry;
-          nextTracking = syncTrialForEntry(
-            nextTracking,
-            entry,
-            false,
-            prev.customRecipes
-          );
-          const updated: CalendarEntry = {
+          const oldIds = [...getTargetFoodIdsForEntry(entry, prev.customRecipes)].sort();
+          const candidateEntry: CalendarEntry = {
             ...entry,
             mealSlot: opts.mealSlot ?? entry.mealSlot,
             foodId: opts.foodId,
@@ -1094,21 +1632,81 @@ export function useAppState() {
             isAllergenIntro: opts.isAllergenIntro ?? entry.isAllergenIntro,
             allergenId: opts.allergenId,
             planRationale: opts.planRationale,
+          };
+          const newIds = [...getTargetFoodIdsForEntry(candidateEntry, prev.customRecipes)].sort();
+          const foodsChanged =
+            oldIds.length !== newIds.length ||
+            oldIds.some((id, idx) => id !== newIds[idx]);
+
+          for (const aId of getAllergensForEntry(entry, foodMap, prev.customRecipes)) {
+            touchedAllergens.add(aId);
+          }
+          for (const aId of getAllergensForEntry(candidateEntry, foodMap, prev.customRecipes)) {
+            touchedAllergens.add(aId);
+          }
+
+          if (!foodsChanged) {
+            const updatedSameFoods: CalendarEntry = {
+              ...candidateEntry,
+            };
+            if (updatedSameFoods.completed || updatedSameFoods.outcome !== 'not_offered') {
+              nextTracking = syncTrialForEntry(
+                nextTracking,
+                updatedSameFoods,
+                true,
+                prev.customRecipes
+              );
+            }
+            return updatedSameFoods;
+          }
+
+          nextTracking = syncTrialForEntry(
+            nextTracking,
+            entry,
+            false,
+            prev.customRecipes
+          );
+          const updatedNewFoods: CalendarEntry = {
+            ...candidateEntry,
             completed: false,
             skipped: false,
             outcome: 'not_offered',
+            symptoms: undefined,
           };
-          return updated;
+          return updatedNewFoods;
         });
-        return { ...prev, calendarEntries, foodTracking: nextTracking };
+
+        const nextAllergenTracking =
+          touchedAllergens.size > 0
+            ? reconcileAllergenTracking(
+                prev.allergenTracking,
+                nextTracking,
+                calendarEntries,
+                combinedFoods,
+                prev.customRecipes,
+                touchedAllergens
+              )
+            : prev.allergenTracking;
+
+        return {
+          ...prev,
+          calendarEntries,
+          foodTracking: nextTracking,
+          allergenTracking: nextAllergenTracking,
+        };
       });
     },
     []
   );
 
   const moveEntryToDate = useCallback((entryId: string, targetDate: string) => {
+    if (!isValidISODate(targetDate)) return;
     setState((prev) => {
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+      const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
       let nextTracking = prev.foodTracking;
+      const touchedAllergens = new Set<string>();
+
       const calendarEntries = prev.calendarEntries.map((entry) => {
         if (entry.id !== entryId) return entry;
         const updated: CalendarEntry = {
@@ -1123,13 +1721,30 @@ export function useAppState() {
             true,
             prev.customRecipes
           );
+          for (const aId of getAllergensForEntry(updated, foodMap, prev.customRecipes)) {
+            touchedAllergens.add(aId);
+          }
         }
         return updated;
       });
+
+      const nextAllergenTracking =
+        touchedAllergens.size > 0
+          ? reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextTracking,
+              calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touchedAllergens
+            )
+          : prev.allergenTracking;
+
       return {
         ...prev,
         calendarEntries,
         foodTracking: nextTracking,
+        allergenTracking: nextAllergenTracking,
         milkOnlyDates: (prev.milkOnlyDates || []).filter((d) => d !== targetDate),
       };
     });
@@ -1139,6 +1754,10 @@ export function useAppState() {
     setState((prev) => {
       const target = prev.calendarEntries.find((e) => e.id === entryId);
       if (!target) return prev;
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+      const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
+      const touchedAllergens = getAllergensForEntry(target, foodMap, prev.customRecipes);
+
       let nextTracking = syncTrialForEntry(
         prev.foodTracking,
         target,
@@ -1155,7 +1774,7 @@ export function useAppState() {
             outcome: 'not_offered' as MealReactionOutcome,
           };
         }
-        if (shiftLaterEntries && entry.date > target.date && !entry.completed) {
+        if (shiftLaterEntries && entry.date > target.date && !entry.completed && entry.outcome === 'not_offered') {
           const shifted = { ...entry, date: addDays(entry.date, 1) };
           nextTracking = syncTrialForEntry(
             nextTracking,
@@ -1168,7 +1787,24 @@ export function useAppState() {
         return entry;
       });
 
-      return { ...prev, calendarEntries, foodTracking: nextTracking };
+      const nextAllergenTracking =
+        touchedAllergens.size > 0
+          ? reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextTracking,
+              calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touchedAllergens
+            )
+          : prev.allergenTracking;
+
+      return {
+        ...prev,
+        calendarEntries,
+        foodTracking: nextTracking,
+        allergenTracking: nextAllergenTracking,
+      };
     });
   }, []);
 
@@ -1184,13 +1820,33 @@ export function useAppState() {
   const deleteEntry = useCallback((entryId: string) => {
     setState((prev) => {
       const target = prev.calendarEntries.find((e) => e.id === entryId);
-      const nextTracking = target
-        ? syncTrialForEntry(prev.foodTracking, target, false, prev.customRecipes)
-        : prev.foodTracking;
+      if (!target) return prev;
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+      const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
+      const touchedAllergens = getAllergensForEntry(target, foodMap, prev.customRecipes);
+      const nextTracking = syncTrialForEntry(
+        prev.foodTracking,
+        target,
+        false,
+        prev.customRecipes
+      );
+      const calendarEntries = prev.calendarEntries.filter((e) => e.id !== entryId);
+      const nextAllergenTracking =
+        touchedAllergens.size > 0
+          ? reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextTracking,
+              calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touchedAllergens
+            )
+          : prev.allergenTracking;
       return {
         ...prev,
-        calendarEntries: prev.calendarEntries.filter((e) => e.id !== entryId),
+        calendarEntries,
         foodTracking: nextTracking,
+        allergenTracking: nextAllergenTracking,
       };
     });
   }, []);
@@ -1201,29 +1857,39 @@ export function useAppState() {
       options?: { autoCombineSameSlot?: boolean }
     ) => {
       const normalizedSlot = normalizeMealSlot(entry.mealSlot);
+      const safeDate = sanitizeISODate(entry.date, toISODate(new Date()));
       let createdOrUpdatedId = `cal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       setState((prev) => {
         const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+        const foodMap = new Map(combinedFoods.map((f) => [f.id, f]));
         const nextMilkOnlyDates = (prev.milkOnlyDates || []).filter(
-          (d) => d !== entry.date
+          (d) => d !== safeDate
         );
 
         const shouldAutoCombine = options?.autoCombineSameSlot !== false;
-        const incomingFoodIds = getTargetFoodIdsForEntry(
-          {
-            ...entry,
-            id: createdOrUpdatedId,
-            mealSlot: normalizedSlot,
-          },
-          prev.customRecipes
+        const incomingFoodIds = Array.from(
+          new Set(
+            getTargetFoodIdsForEntry(
+              {
+                ...entry,
+                date: safeDate,
+                id: createdOrUpdatedId,
+                mealSlot: normalizedSlot,
+              },
+              prev.customRecipes
+            )
+          )
         );
 
+        // Only auto-combine with an unlogged planned entry; NEVER overwrite or auto-complete an already logged meal
         const existingIdx = shouldAutoCombine
           ? prev.calendarEntries.findIndex(
               (e) =>
-                e.date === entry.date &&
+                e.date === safeDate &&
                 !e.skipped &&
+                !e.completed &&
+                e.outcome === 'not_offered' &&
                 normalizeMealSlot(e.mealSlot) === normalizedSlot
             )
           : -1;
@@ -1236,7 +1902,7 @@ export function useAppState() {
           const mergedTexture: TextureOption =
             matchedRecipe?.category === 'Porridge'
               ? 'puree'
-              : existing.texture || entry.texture;
+              : normalizeTexture(existing.texture, normalizeTexture(entry.texture, 'puree'));
 
           const mergedTitle = matchedRecipe
             ? matchedRecipe.titleEn
@@ -1245,11 +1911,29 @@ export function useAppState() {
             : entry.customTitle || existing.customTitle;
 
           const allergenFood = mergedIds
-            .map((id) => combinedFoods.find((f) => f.id === id))
+            .map((id) => foodMap.get(id))
             .find((f) => f?.isCommonAllergen);
+
+          const nextOutcome = normalizeOutcome(
+            existing.outcome !== 'not_offered' ? existing.outcome : entry.outcome,
+            'not_offered'
+          );
+          const nextCompleted = Boolean(existing.completed || entry.completed || nextOutcome !== 'not_offered');
+
+          const existingNoteTrimmed = (existing.notes || '').trim();
+          const incomingNoteTrimmed = (entry.notes || '').trim();
+          const combinedNotes =
+            existingNoteTrimmed && incomingNoteTrimmed && existingNoteTrimmed !== incomingNoteTrimmed
+              ? `${existingNoteTrimmed}\n${incomingNoteTrimmed}`
+              : existingNoteTrimmed || incomingNoteTrimmed;
+          const combinedSymptoms = normalizeSymptomTags([
+            ...(existing.symptoms || []),
+            ...(entry.symptoms || []),
+          ]);
 
           const updatedEntry: CalendarEntry = {
             ...existing,
+            date: safeDate,
             mealSlot: normalizedSlot,
             foodId: mergedIds[0],
             foodIds: mergedIds,
@@ -1264,15 +1948,20 @@ export function useAppState() {
               Boolean(allergenFood),
             allergenId:
               existing.allergenId || entry.allergenId || allergenFood?.allergenId,
-            completed: existing.completed || entry.completed,
-            outcome:
-              existing.outcome !== 'not_offered' ? existing.outcome : entry.outcome,
-            notes: existing.notes || entry.notes || '',
+            completed: nextCompleted,
+            outcome: nextOutcome,
+            symptoms: combinedSymptoms.length > 0 ? combinedSymptoms : undefined,
+            notes: combinedNotes,
           };
 
           createdOrUpdatedId = existing.id;
 
           let nextTracking = prev.foodTracking;
+          let nextAllergenTracking = prev.allergenTracking;
+          const nextEntries = prev.calendarEntries.map((item, idx) =>
+            idx === existingIdx ? updatedEntry : item
+          );
+
           if (updatedEntry.completed || updatedEntry.outcome !== 'not_offered') {
             nextTracking = syncTrialForEntry(
               nextTracking,
@@ -1280,16 +1969,40 @@ export function useAppState() {
               true,
               prev.customRecipes
             );
+            const touched = getAllergensForEntry(updatedEntry, foodMap, prev.customRecipes);
+            if (touched.size > 0) {
+              nextAllergenTracking = reconcileAllergenTracking(
+                nextAllergenTracking,
+                nextTracking,
+                nextEntries,
+                combinedFoods,
+                prev.customRecipes,
+                touched
+              );
+            }
           }
-
-          const nextEntries = prev.calendarEntries.map((item, idx) =>
-            idx === existingIdx ? updatedEntry : item
-          );
 
           return {
             ...prev,
             calendarEntries: nextEntries,
             foodTracking: nextTracking,
+            allergenTracking: nextAllergenTracking,
+            milkOnlyDates: nextMilkOnlyDates,
+          };
+        }
+
+        // Prevent duplicate identical unlogged entry on double-tap/repeat save in the exact same slot
+        const incomingSig = `${safeDate}__${normalizedSlot}__${incomingFoodIds.slice().sort().join(',')}__${(entry.customTitle || '').trim().toLowerCase()}`;
+        const exactUnloggedDup = prev.calendarEntries.find((e) => {
+          if (e.skipped || e.completed || e.outcome !== 'not_offered') return false;
+          const eIds = getTargetFoodIdsForEntry(e, prev.customRecipes).slice().sort().join(',');
+          const eSig = `${e.date}__${normalizeMealSlot(e.mealSlot)}__${eIds}__${(e.customTitle || '').trim().toLowerCase()}`;
+          return eSig === incomingSig;
+        });
+        if (exactUnloggedDup && !entry.completed && entry.outcome === 'not_offered') {
+          createdOrUpdatedId = exactUnloggedDup.id;
+          return {
+            ...prev,
             milkOnlyDates: nextMilkOnlyDates,
           };
         }
@@ -1299,31 +2012,56 @@ export function useAppState() {
             ? findMatchingRecipeForFoods(incomingFoodIds, prev.customRecipes)
             : undefined;
         const resolvedRecipeId = entry.recipeId || matchedNewRecipe?.id;
+        const safeTexture = normalizeTexture(entry.texture, 'puree');
         const resolvedTitle =
           entry.customTitle ||
           matchedNewRecipe?.titleEn ||
           (incomingFoodIds.length > 1
-            ? formatCombinedMealTitle(incomingFoodIds, combinedFoods, entry.texture)
+            ? formatCombinedMealTitle(incomingFoodIds, combinedFoods, safeTexture)
             : undefined);
+
+        const safeOutcome = normalizeOutcome(entry.outcome, 'not_offered');
+        const safeCompleted = Boolean(entry.completed || safeOutcome !== 'not_offered');
 
         const newEntry: CalendarEntry = {
           ...entry,
+          date: safeDate,
           mealSlot: normalizedSlot,
           recipeId: resolvedRecipeId,
           foodId: incomingFoodIds[0] || entry.foodId,
           foodIds: incomingFoodIds.length > 0 ? incomingFoodIds : entry.foodIds,
           customTitle: resolvedTitle,
+          texture: safeTexture,
+          outcome: safeOutcome,
+          completed: safeCompleted,
           id: createdOrUpdatedId,
         };
 
-        const nextTracking = newEntry.completed
+        const nextEntries = [...prev.calendarEntries, newEntry];
+        const nextTracking = safeCompleted
           ? syncTrialForEntry(prev.foodTracking, newEntry, true, prev.customRecipes)
           : prev.foodTracking;
 
+        let nextAllergenTracking = prev.allergenTracking;
+        if (safeCompleted) {
+          const touched = getAllergensForEntry(newEntry, foodMap, prev.customRecipes);
+          if (touched.size > 0) {
+            nextAllergenTracking = reconcileAllergenTracking(
+              nextAllergenTracking,
+              nextTracking,
+              nextEntries,
+              combinedFoods,
+              prev.customRecipes,
+              touched
+            );
+          }
+        }
+
         return {
           ...prev,
-          calendarEntries: [...prev.calendarEntries, newEntry],
+          calendarEntries: nextEntries,
           foodTracking: nextTracking,
+          allergenTracking: nextAllergenTracking,
           milkOnlyDates: nextMilkOnlyDates,
         };
       });
@@ -1334,6 +2072,7 @@ export function useAppState() {
   );
 
   const setDayMilkOnly = useCallback((date: string, isMilkOnly: boolean) => {
+    if (!isValidISODate(date)) return;
     setState((prev) => {
       const currentDates = prev.milkOnlyDates || [];
       if (!isMilkOnly) {
@@ -1357,24 +2096,47 @@ export function useAppState() {
   }, []);
 
   const copyEntryToDates = useCallback((entryId: string, targetDates: string[]) => {
-    if (targetDates.length === 0) return;
+    const validTargets = Array.from(new Set(targetDates.filter((d) => isValidISODate(d))));
+    if (validTargets.length === 0) return;
     setState((prev) => {
       const source = prev.calendarEntries.find((e) => e.id === entryId);
       if (!source) return prev;
-      const targetSet = new Set(targetDates);
-      const clones: CalendarEntry[] = targetDates.map((date, idx) => ({
-        ...source,
-        id: `cal_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
-        date,
-        completed: false,
-        skipped: false,
-        outcome: 'not_offered',
-        notes: '',
-      }));
+      const sourceSlot = normalizeMealSlot(source.mealSlot);
+      const sourceFoodKey = getTargetFoodIdsForEntry(source, prev.customRecipes).slice().sort().join(',');
+      const sourceSig = `${sourceSlot}__${source.recipeId || ''}__${sourceFoodKey}__${(source.customTitle || '').trim().toLowerCase()}`;
+
+      const existingSigs = new Set(
+        prev.calendarEntries
+          .filter((e) => !e.skipped)
+          .map((e) => {
+            const fKey = getTargetFoodIdsForEntry(e, prev.customRecipes).slice().sort().join(',');
+            return `${e.date}__${normalizeMealSlot(e.mealSlot)}__${e.recipeId || ''}__${fKey}__${(e.customTitle || '').trim().toLowerCase()}`;
+          })
+      );
+
+      const clones: CalendarEntry[] = [];
+      const copiedDates = new Set<string>();
+      validTargets.forEach((date, idx) => {
+        if (existingSigs.has(`${date}__${sourceSig}`)) return;
+        existingSigs.add(`${date}__${sourceSig}`);
+        copiedDates.add(date);
+        clones.push({
+          ...source,
+          id: `cal_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+          date,
+          completed: false,
+          skipped: false,
+          outcome: 'not_offered',
+          symptoms: undefined,
+          notes: '',
+        });
+      });
+
+      if (clones.length === 0) return prev;
       return {
         ...prev,
         calendarEntries: [...prev.calendarEntries, ...clones],
-        milkOnlyDates: (prev.milkOnlyDates || []).filter((d) => !targetSet.has(d)),
+        milkOnlyDates: (prev.milkOnlyDates || []).filter((d) => !copiedDates.has(d)),
       };
     });
   }, []);
@@ -1383,7 +2145,7 @@ export function useAppState() {
     setState((prev) => ({
       ...prev,
       calendarEntries: prev.calendarEntries.filter(
-        (e) => !(e.date.startsWith(yearMonth) && !e.completed)
+        (e) => !(e.date.startsWith(yearMonth) && !e.completed && e.outcome === 'not_offered')
       ),
     }));
   }, []);
@@ -1391,6 +2153,7 @@ export function useAppState() {
   const logManualFoodTrial = useCallback(
     (foodId: string, trial: Omit<FoodTrialEntry, 'id'>) => {
       setState((prev) => {
+        const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
         const cur = prev.foodTracking[foodId] || {
           foodId,
           introduced: false,
@@ -1398,56 +2161,54 @@ export function useAppState() {
           trials: [],
           customNotes: '',
         };
+        const safeDate = sanitizeISODate(trial.date, toISODate(new Date()));
+        const safeOutcome = normalizeOutcome(trial.outcome, 'accepted');
+        const safeTexture = normalizeTexture(trial.texture, 'puree');
+        const safeSymptoms = normalizeSymptomTags(trial.symptoms);
+
         const newTrial: FoodTrialEntry = {
           ...trial,
+          date: safeDate,
+          outcome: safeOutcome,
+          texture: safeTexture,
+          symptoms: safeSymptoms.length > 0 ? safeSymptoms : undefined,
+          notes: typeof trial.notes === 'string' ? trial.notes : '',
           id: `manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         };
         const nextTrials = [...cur.trials, newTrial].sort((a, b) => a.date.localeCompare(b.date));
         const shouldMarkIntro =
-          trial.outcome === 'loved' ||
-          trial.outcome === 'accepted' ||
-          trial.outcome === 'mouthed' ||
-          trial.outcome === 'gagged' ||
-          trial.outcome === 'coughed';
+          safeOutcome === 'loved' ||
+          safeOutcome === 'accepted' ||
+          safeOutcome === 'mouthed' ||
+          safeOutcome === 'disliked' ||
+          safeOutcome === 'gagged' ||
+          safeOutcome === 'coughed';
 
-        let nextAllergenTracking = prev.allergenTracking;
-        const food = [...INITIAL_FOODS, ...prev.customFoods].find((f) => f.id === foodId);
-        if (food?.isCommonAllergen && food.allergenId && shouldMarkIntro) {
-          const curAlg = nextAllergenTracking[food.allergenId] || {
-            allergenId: food.allergenId,
-            introduced: false,
-            toleratedRegularly: false,
-            notes: '',
-          };
-          const earliest =
-            !curAlg.firstIntroducedDate || trial.date < curAlg.firstIntroducedDate
-              ? trial.date
-              : curAlg.firstIntroducedDate;
-          const latest =
-            !curAlg.lastOfferedDate || trial.date > curAlg.lastOfferedDate
-              ? trial.date
-              : curAlg.lastOfferedDate;
-          nextAllergenTracking = {
-            ...nextAllergenTracking,
-            [food.allergenId]: {
-              ...curAlg,
-              introduced: true,
-              firstIntroducedDate: earliest,
-              lastOfferedDate: latest,
-            },
-          };
-        }
+        const nextFoodTracking = {
+          ...prev.foodTracking,
+          [foodId]: {
+            ...cur,
+            introduced: cur.introduced || shouldMarkIntro,
+            trials: nextTrials,
+          },
+        };
+
+        const food = combinedFoods.find((f) => f.id === foodId);
+        const nextAllergenTracking =
+          food?.isCommonAllergen && food.allergenId
+            ? reconcileAllergenTracking(
+                prev.allergenTracking,
+                nextFoodTracking,
+                prev.calendarEntries,
+                combinedFoods,
+                prev.customRecipes,
+                [food.allergenId]
+              )
+            : prev.allergenTracking;
 
         return {
           ...prev,
-          foodTracking: {
-            ...prev.foodTracking,
-            [foodId]: {
-              ...cur,
-              introduced: cur.introduced || shouldMarkIntro,
-              trials: nextTrials,
-            },
-          },
+          foodTracking: nextFoodTracking,
           allergenTracking: nextAllergenTracking,
         };
       });
@@ -1457,6 +2218,7 @@ export function useAppState() {
 
   const toggleFoodIntroduced = useCallback((foodId: string, introduced: boolean) => {
     setState((prev) => {
+      const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
       const cur = prev.foodTracking[foodId] || {
         foodId,
         introduced: false,
@@ -1464,15 +2226,57 @@ export function useAppState() {
         trials: [],
         customNotes: '',
       };
+      const nextFoodTracking = {
+        ...prev.foodTracking,
+        [foodId]: {
+          ...cur,
+          introduced,
+        },
+      };
+      const food = combinedFoods.find((f) => f.id === foodId);
+      let nextAllergenTracking = prev.allergenTracking;
+      if (food?.isCommonAllergen && food.allergenId) {
+        const aId = food.allergenId;
+        if (introduced) {
+          const curAlg = prev.allergenTracking[aId] || {
+            allergenId: aId,
+            introduced: false,
+            toleratedRegularly: false,
+            notes: '',
+          };
+          if (!curAlg.introduced) {
+            nextAllergenTracking = {
+              ...prev.allergenTracking,
+              [aId]: {
+                ...curAlg,
+                introduced: true,
+              },
+            };
+          }
+        } else if (cur.trials.length === 0) {
+          const anyOtherFoodWithAllergenIntroduced = combinedFoods.some(
+            (other) =>
+              other.id !== foodId &&
+              other.isCommonAllergen &&
+              other.allergenId === aId &&
+              nextFoodTracking[other.id]?.introduced
+          );
+          if (!anyOtherFoodWithAllergenIntroduced) {
+            nextAllergenTracking = reconcileAllergenTracking(
+              prev.allergenTracking,
+              nextFoodTracking,
+              prev.calendarEntries,
+              combinedFoods,
+              prev.customRecipes,
+              [aId]
+            );
+          }
+        }
+      }
       return {
         ...prev,
-        foodTracking: {
-          ...prev.foodTracking,
-          [foodId]: {
-            ...cur,
-            introduced,
-          },
-        },
+        foodTracking: nextFoodTracking,
+        allergenTracking: nextAllergenTracking,
       };
     });
   }, []);
@@ -1499,30 +2303,76 @@ export function useAppState() {
     });
   }, []);
 
-  const addCustomFood = useCallback((food: FoodItem) => {
-    setState((prev) => ({
-      ...prev,
-      customFoods: [...prev.customFoods, food],
-      foodTracking: {
-        ...prev.foodTracking,
-        [food.id]: {
-          foodId: food.id,
-          introduced: false,
-          initialBaselineCount: 0,
-          trials: [],
-          customNotes: '',
-        },
-      },
-    }));
-  }, []);
+  const addCustomFood = useCallback(
+    (food: FoodItem): { ok: boolean; food: FoodItem; duplicate?: boolean } => {
+      const incomingKeys = getFoodNameKeys(food);
+      const existing = latestFoodsRef.current.find(
+        (f) =>
+          f.id === food.id ||
+          getFoodNameKeys(f).some((k) => incomingKeys.includes(k))
+      );
+      if (existing) {
+        return { ok: false, food: existing, duplicate: true };
+      }
 
-  const addCustomRecipe = useCallback((recipe: RecipeItem) => {
-    const cleanRecipe: RecipeItem = { ...recipe, isCustom: true };
-    setState((prev) => ({
-      ...prev,
-      customRecipes: [cleanRecipe, ...(prev.customRecipes || [])],
-    }));
-  }, []);
+      setState((prev) => {
+        const currentAll = [...INITIAL_FOODS, ...prev.customFoods];
+        const dup = currentAll.find(
+          (f) =>
+            f.id === food.id ||
+            getFoodNameKeys(f).some((k) => incomingKeys.includes(k))
+        );
+        if (dup) return prev;
+        return {
+          ...prev,
+          customFoods: [...prev.customFoods, food],
+          foodTracking: {
+            ...prev.foodTracking,
+            [food.id]: {
+              foodId: food.id,
+              introduced: false,
+              initialBaselineCount: 0,
+              trials: [],
+              customNotes: '',
+            },
+          },
+        };
+      });
+      return { ok: true, food };
+    },
+    []
+  );
+
+  const addCustomRecipe = useCallback(
+    (recipe: RecipeItem): { ok: boolean; recipe: RecipeItem; duplicate?: boolean } => {
+      const incomingKeys = getRecipeTitleKeys(recipe);
+      const existing = latestRecipesRef.current.find(
+        (r) =>
+          r.id === recipe.id ||
+          getRecipeTitleKeys(r).some((k) => incomingKeys.includes(k))
+      );
+      if (existing) {
+        return { ok: false, recipe: existing, duplicate: true };
+      }
+
+      const cleanRecipe: RecipeItem = { ...recipe, isCustom: true };
+      setState((prev) => {
+        const currentCustom = prev.customRecipes || [];
+        const dup = mergeRecipes(currentCustom).find(
+          (r) =>
+            r.id === cleanRecipe.id ||
+            getRecipeTitleKeys(r).some((k) => incomingKeys.includes(k))
+        );
+        if (dup) return prev;
+        return {
+          ...prev,
+          customRecipes: [cleanRecipe, ...currentCustom],
+        };
+      });
+      return { ok: true, recipe: cleanRecipe };
+    },
+    []
+  );
 
   const deleteCustomRecipe = useCallback((recipeId: string) => {
     setState((prev) => {
@@ -1555,14 +2405,88 @@ export function useAppState() {
           toleratedRegularly: false,
           notes: '',
         };
+        const mergedFirst =
+          patch.firstIntroducedDate !== undefined
+            ? isValidISODate(patch.firstIntroducedDate)
+              ? patch.firstIntroducedDate
+              : undefined
+            : cur.firstIntroducedDate;
+        const rawLast =
+          patch.lastOfferedDate !== undefined
+            ? isValidISODate(patch.lastOfferedDate)
+              ? patch.lastOfferedDate
+              : undefined
+            : cur.lastOfferedDate;
+        const mergedLast =
+          mergedFirst && rawLast && rawLast < mergedFirst ? mergedFirst : rawLast;
+
+        const nextAllergen: AllergenTracking = {
+          ...cur,
+          ...patch,
+          allergenId,
+          firstIntroducedDate: mergedFirst,
+          lastOfferedDate: mergedLast,
+        };
+
+        let nextFoodTracking = prev.foodTracking;
+        if (patch.introduced !== undefined) {
+          const combinedFoods = [...INITIAL_FOODS, ...prev.customFoods];
+          const allergenFoods = combinedFoods.filter(
+            (f) => f.isCommonAllergen && f.allergenId === allergenId
+          );
+
+          if (patch.introduced) {
+            const anyAlreadyIntroduced = allergenFoods.some(
+              (f) => prev.foodTracking[f.id]?.introduced
+            );
+            if (!anyAlreadyIntroduced) {
+              const guideLinkedId = ALLERGEN_GUIDES.find((g) => g.id === allergenId)?.linkedFoodId;
+              const primaryFoodId =
+                (guideLinkedId && combinedFoods.some((f) => f.id === guideLinkedId)
+                  ? guideLinkedId
+                  : allergenFoods[0]?.id) || guideLinkedId;
+              if (primaryFoodId) {
+                const existingRec = prev.foodTracking[primaryFoodId] || {
+                  foodId: primaryFoodId,
+                  introduced: false,
+                  initialBaselineCount: 0,
+                  trials: [],
+                  customNotes: '',
+                };
+                nextFoodTracking = {
+                  ...prev.foodTracking,
+                  [primaryFoodId]: {
+                    ...existingRec,
+                    introduced: true,
+                  },
+                };
+              }
+            }
+          } else {
+            const updatedFoods: Record<string, FoodTrackingRecord> = { ...prev.foodTracking };
+            let changed = false;
+            for (const f of allergenFoods) {
+              const rec = updatedFoods[f.id];
+              if (rec && rec.introduced && rec.trials.length === 0 && (rec.initialBaselineCount || 0) === 0) {
+                updatedFoods[f.id] = {
+                  ...rec,
+                  introduced: false,
+                };
+                changed = true;
+              }
+            }
+            if (changed) {
+              nextFoodTracking = updatedFoods;
+            }
+          }
+        }
+
         return {
           ...prev,
+          foodTracking: nextFoodTracking,
           allergenTracking: {
             ...prev.allergenTracking,
-            [allergenId]: {
-              ...cur,
-              ...patch,
-            },
+            [allergenId]: nextAllergen,
           },
         };
       });
@@ -1578,22 +2502,27 @@ export function useAppState() {
   }, []);
 
   const exportBackupJson = useCallback(() => {
-    return JSON.stringify(latestStateRef.current, null, 2);
+    return JSON.stringify(
+      {
+        ...latestStateRef.current,
+        exportedAt: new Date().toISOString(),
+      },
+      null,
+      2
+    );
   }, []);
 
   const importBackupJson = useCallback(
     (rawJson: string): { ok: boolean; error?: string } => {
       try {
-        const parsed = JSON.parse(rawJson) as AppState;
-        if (!parsed || !parsed.profile || !Array.isArray(parsed.calendarEntries)) {
+        if (!rawJson || !rawJson.trim()) {
+          return { ok: false, error: 'Backup file is empty.' };
+        }
+        const parsed = JSON.parse(rawJson);
+        if (!hasRecognizableAppStateShape(parsed)) {
           return { ok: false, error: 'Invalid backup file structure.' };
         }
         const migrated = normalizeAndMigrateAppState(parsed);
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        hasPendingSaveRef.current = false;
         runPersist(migrated);
         setState(migrated);
         return { ok: true };
@@ -1607,16 +2536,14 @@ export function useAppState() {
   const mergeBackupJson = useCallback(
     (rawJson: string): { ok: boolean; error?: string; summary?: string } => {
       try {
-        const parsed = JSON.parse(rawJson) as AppState;
-        if (!parsed || !parsed.profile || !Array.isArray(parsed.calendarEntries)) {
+        if (!rawJson || !rawJson.trim()) {
+          return { ok: false, error: 'Backup file is empty.' };
+        }
+        const parsed = JSON.parse(rawJson);
+        if (!hasRecognizableAppStateShape(parsed)) {
           return { ok: false, error: 'Invalid backup file structure.' };
         }
         const res = mergeCaregiverStates(latestStateRef.current, parsed);
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        hasPendingSaveRef.current = false;
         runPersist(res.merged);
         setState(res.merged);
 
@@ -1872,11 +2799,6 @@ export function useAppState() {
           : mode === 'sample'
           ? { ...createInitialAppState(), onboardingCompleted: true }
           : createCleanOnboardingState(latestStateRef.current.profile, true);
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      hasPendingSaveRef.current = false;
       runPersist(fresh);
       setState(fresh);
     },

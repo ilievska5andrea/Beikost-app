@@ -250,9 +250,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [noteSavedToast, setNoteSavedToast] = useState(false);
   const isComposingNoteRef = useRef(false);
   const isNoteFocusedRef = useRef(false);
+  const isNoteDirtyRef = useRef(false);
+  const latestNoteEntryIdRef = useRef(activeEntryId);
+  const latestNoteDraftRef = useRef(noteDraft);
+  const onUpdateNotesRef = useRef(onUpdateNotes);
   const noteSavedTimerRef = useRef<number | null>(null);
 
+  latestNoteDraftRef.current = noteDraft;
+  onUpdateNotesRef.current = onUpdateNotes;
+
   useEffect(() => {
+    const prevId = latestNoteEntryIdRef.current;
+    if (prevId && prevId !== activeEntryId && isNoteDirtyRef.current) {
+      onUpdateNotesRef.current(prevId, latestNoteDraftRef.current);
+    }
+    latestNoteEntryIdRef.current = activeEntryId;
+    isNoteDirtyRef.current = false;
     setNoteDraft(activeEntryNotes);
     setNoteSavedToast(false);
   }, [activeEntryId]);
@@ -260,11 +273,27 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   useEffect(() => {
     if (!isNoteFocusedRef.current && !isComposingNoteRef.current) {
       setNoteDraft(activeEntryNotes);
+      isNoteDirtyRef.current = false;
     }
   }, [activeEntryNotes]);
 
+  useEffect(() => {
+    return () => {
+      if (noteSavedTimerRef.current) {
+        window.clearTimeout(noteSavedTimerRef.current);
+      }
+      if (latestNoteEntryIdRef.current && isNoteDirtyRef.current) {
+        onUpdateNotesRef.current(
+          latestNoteEntryIdRef.current,
+          latestNoteDraftRef.current
+        );
+      }
+    };
+  }, []);
+
   const commitMealNote = (text: string, showSavedFeedback = false) => {
     if (!activeEntryId) return;
+    isNoteDirtyRef.current = false;
     onUpdateNotes(activeEntryId, text);
     if (showSavedFeedback) {
       setNoteSavedToast(true);
@@ -1081,6 +1110,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 onChange={(e) => {
                   const val = e.target.value;
                   setNoteDraft(val);
+                  isNoteDirtyRef.current = true;
                   setNoteSavedToast(false);
                   if (!isComposingNoteRef.current) {
                     commitMealNote(val, false);
@@ -1089,7 +1119,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 onBlur={() => {
                   isNoteFocusedRef.current = false;
                   isComposingNoteRef.current = false;
-                  if (noteDraft !== activeEntryNotes) {
+                  if (noteDraft !== activeEntryNotes || isNoteDirtyRef.current) {
                     commitMealNote(noteDraft, true);
                   }
                 }}

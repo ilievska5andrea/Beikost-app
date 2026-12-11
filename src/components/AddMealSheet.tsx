@@ -2,7 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { Check, Info, Milk, Plus, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import { ALLERGEN_GUIDES } from '../data/allergens';
 import { getFoodPhotoUrl, getRecipePhotoUrl } from '../data/foodImages';
-import { getRecipeById, mergeRecipes } from '../data/recipes';
+import { detectRecipeAllergenIds, getRecipeById, mergeRecipes } from '../data/recipes';
 import { useModalBehavior } from '../hooks/useModalBehavior';
 import { useTodayIso } from '../hooks/useTodayIso';
 import { dismissKeyboard, scrollSearchRowIntoView } from '../hooks/useVisualViewport';
@@ -354,6 +354,7 @@ export const AddMealSheet: React.FC<AddMealSheetProps> = ({
 
   const buildStagedEntry = (): Omit<CalendarEntry, 'id'> | null => {
     if (selectedRecipe) {
+      const detectedAllergens = detectRecipeAllergenIds(selectedRecipe, allFoods);
       return {
         date,
         mealSlot,
@@ -361,9 +362,8 @@ export const AddMealSheet: React.FC<AddMealSheetProps> = ({
         foodId: selectedRecipe.foodIds[0],
         foodIds: selectedRecipe.foodIds,
         texture: selectedRecipe.category === 'Porridge' ? 'puree' : selectedTexture,
-        isAllergenIntro: selectedRecipe.id === 'recipe_milk_cereal_porridge',
-        allergenId:
-          selectedRecipe.id === 'recipe_milk_cereal_porridge' ? 'milk' : undefined,
+        isAllergenIntro: detectedAllergens.length > 0,
+        allergenId: detectedAllergens[0],
         completed: false,
         skipped: false,
         outcome: 'not_offered',
@@ -428,6 +428,9 @@ export const AddMealSheet: React.FC<AddMealSheetProps> = ({
         ? 'puree'
         : selectedTexture;
 
+      const matchedAllergens = matchedMultiRecipe
+        ? detectRecipeAllergenIds(matchedMultiRecipe, allFoods)
+        : [];
       return {
         date,
         mealSlot,
@@ -437,8 +440,8 @@ export const AddMealSheet: React.FC<AddMealSheetProps> = ({
         customTitle:
           multiFoodIds.length > 1 || matchedMultiRecipe ? stagedTitle : undefined,
         texture: resolvedTexture,
-        isAllergenIntro: !!allergenFood,
-        allergenId: allergenFood?.allergenId,
+        isAllergenIntro: !!allergenFood || matchedAllergens.length > 0,
+        allergenId: allergenFood?.allergenId || matchedAllergens[0],
         completed: false,
         skipped: false,
         outcome: 'not_offered',

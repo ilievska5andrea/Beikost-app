@@ -5,26 +5,45 @@ export function toISODate(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-export function parseISODate(iso: string): Date {
+export function isValidISODate(iso: unknown): iso is string {
+  if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
   const [y, m, d] = iso.split('-').map(Number);
-  return new Date(y, (m || 1) - 1, d || 1, 12, 0, 0, 0);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d, 12, 0, 0, 0);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+export function sanitizeISODate(iso: unknown, fallback?: string): string {
+  if (isValidISODate(iso)) return iso;
+  if (fallback && isValidISODate(fallback)) return fallback;
+  return toISODate(new Date());
+}
+
+export function parseISODate(iso: string): Date {
+  if (!isValidISODate(iso)) {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
+  }
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, m - 1, d, 12, 0, 0, 0);
 }
 
 export function formatGermanDate(iso: string): string {
-  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  if (!isValidISODate(iso)) return typeof iso === 'string' ? iso : '';
   const [y, m, d] = iso.split('-');
   return `${d}.${m}.${y}`;
 }
 
 export function formatShortGermanDate(iso: string): string {
-  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  if (!isValidISODate(iso)) return typeof iso === 'string' ? iso : '';
   const [, m, d] = iso.split('-');
   return `${d}.${m}.`;
 }
 
 export function addDays(iso: string, delta: number): string {
   const dt = parseISODate(iso);
-  dt.setDate(dt.getDate() + delta);
+  dt.setDate(dt.getDate() + (Number.isFinite(delta) ? delta : 0));
   return toISODate(dt);
 }
 
@@ -38,17 +57,20 @@ const MONTHS_EN = [
 export function getWeekdayShort(iso: string): { en: string; de: string } {
   const dt = parseISODate(iso);
   const idx = dt.getDay();
-  return { en: WEEKDAYS_EN[idx], de: WEEKDAYS_DE[idx] };
+  return { en: WEEKDAYS_EN[idx] ?? 'Mon', de: WEEKDAYS_DE[idx] ?? 'Mo' };
 }
 
 export function formatMonthYear(year: number, monthZeroIndexed: number): string {
-  return `${MONTHS_EN[monthZeroIndexed]} ${year}`;
+  const safeMonth = Number.isFinite(monthZeroIndexed)
+    ? ((monthZeroIndexed % 12) + 12) % 12
+    : 0;
+  return `${MONTHS_EN[safeMonth] || 'January'} ${year}`;
 }
 
 export function formatFullDayHeader(iso: string): string {
   const dt = parseISODate(iso);
-  const wd = WEEKDAYS_EN[dt.getDay()];
-  return `${wd}, ${formatGermanDate(iso)}`;
+  const wd = WEEKDAYS_EN[dt.getDay()] ?? '';
+  return wd ? `${wd}, ${formatGermanDate(iso)}` : formatGermanDate(iso);
 }
 
 export interface CalculatedAge {
@@ -62,7 +84,7 @@ export interface CalculatedAge {
 }
 
 export function calculateBabyAge(dobIso: string, targetIso: string): CalculatedAge {
-  if (!dobIso || !targetIso) {
+  if (!isValidISODate(dobIso) || !isValidISODate(targetIso)) {
     return {
       months: 0,
       days: 0,

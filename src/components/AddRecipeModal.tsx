@@ -16,8 +16,11 @@ import { TEXTURE_LABELS } from '../utils/labels';
 
 interface AddRecipeModalProps {
   allFoods: FoodItem[];
+  existingRecipes?: RecipeItem[];
   onClose: () => void;
-  onSaveRecipe: (recipe: RecipeItem) => void;
+  onSaveRecipe: (
+    recipe: RecipeItem
+  ) => { ok: boolean; recipe: RecipeItem; duplicate?: boolean } | void;
 }
 
 const RECIPE_CATEGORIES: RecipeItem['category'][] = [
@@ -108,6 +111,7 @@ function parseIngredientLines(
 
 export const AddRecipeModal: React.FC<AddRecipeModalProps> = ({
   allFoods,
+  existingRecipes = [],
   onClose,
   onSaveRecipe,
 }) => {
@@ -172,6 +176,18 @@ export const AddRecipeModal: React.FC<AddRecipeModalProps> = ({
     const cleanTitle = titleEn.trim();
     if (!cleanTitle) {
       setErrorMsg('Please enter a recipe title.');
+      return;
+    }
+
+    const norm = (val: string) => val.trim().replace(/\s+/g, ' ').toLowerCase();
+    const cleanDe = titleDe.trim();
+    const candidateKeys = [norm(cleanTitle), ...(cleanDe ? [norm(cleanDe)] : [])];
+    const dupTitle = existingRecipes.find((r) => {
+      const rKeys = [norm(r.titleEn), norm(r.titleDe || '')].filter(Boolean);
+      return rKeys.some((k) => candidateKeys.includes(k));
+    });
+    if (dupTitle) {
+      setErrorMsg(`"${dupTitle.titleEn}" already exists in your Recipes library.`);
       return;
     }
 
@@ -277,7 +293,11 @@ export const AddRecipeModal: React.FC<AddRecipeModalProps> = ({
       isCustom: true,
     };
 
-    onSaveRecipe(newRecipe);
+    const saveResult = onSaveRecipe(newRecipe);
+    if (saveResult && saveResult.ok === false) {
+      setErrorMsg(`"${saveResult.recipe.titleEn}" already exists in your Recipes library.`);
+      return;
+    }
     onClose();
   };
 

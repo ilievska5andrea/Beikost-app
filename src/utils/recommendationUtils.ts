@@ -780,7 +780,8 @@ export function generateProgressionRecommendations(
       calendarEntries,
       foodTracking,
       targetDate,
-      allFoods
+      allFoods,
+      customRecipes
     );
     if (rot.introduced && (rot.status === 'overdue' || rot.status === 'due_soon') && (rot.daysSinceLastOffered ?? 0) >= 6) {
       allergenMaintenanceCandidates.push({

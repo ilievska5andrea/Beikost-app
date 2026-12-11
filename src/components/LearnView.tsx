@@ -5,7 +5,6 @@ import {
   ShieldCheck,
   User,
 } from 'lucide-react';
-import { useTodayIso } from '../hooks/useTodayIso';
 import {
   AllergenGuide,
   AllergenTracking,
@@ -16,14 +15,10 @@ import {
   FoodTrialEntry,
   LearnSubTab,
   PediatricianAdvice,
+  RecipeItem,
 } from '../types';
-import { calculateBabyAge, formatGermanDate } from '../utils/dateUtils';
-import { summarizeFoodRecord } from '../utils/labels';
-import {
-  getFeedingApproachNote,
-  getGoalShortCue,
-  getMilkPrepNote,
-} from '../utils/profileLogic';
+import { calculateBabyAge } from '../utils/dateUtils';
+import { useTodayIso } from '../hooks/useTodayIso';
 import { AllergensView } from './AllergensView';
 import { GermanPlanView } from './GermanPlanView';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -35,6 +30,7 @@ interface LearnViewProps {
   profile: BabyProfile;
   calendarEntries: CalendarEntry[];
   allFoods: FoodItem[];
+  customRecipes?: RecipeItem[];
   foodTracking: Record<string, FoodTrackingRecord>;
   allergenTracking: Record<string, AllergenTracking>;
   pediatricianAdvice: PediatricianAdvice;
@@ -60,6 +56,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
   profile,
   calendarEntries,
   allFoods,
+  customRecipes,
   foodTracking,
   allergenTracking,
   pediatricianAdvice,
@@ -73,7 +70,6 @@ export const LearnView: React.FC<LearnViewProps> = ({
 }) => {
   const todayIso = useTodayIso();
   const age = calculateBabyAge(profile.dateOfBirth, todayIso);
-  const introducedCount = allFoods.filter((f) => summarizeFoodRecord(foodTracking[f.id]).introduced).length;
 
   return (
     <div className="space-y-4">
@@ -90,7 +86,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
               className={`min-h-[44px] px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                 active
                   ? 'bg-[#161E29] text-white'
-                  : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#161E29]'
+                  : 'text-[#5B6472] hover:bg-[#F7F8FA] hover:text-[#161E29]'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -108,6 +104,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
           allergenTracking={allergenTracking}
           calendarEntries={calendarEntries}
           allFoods={allFoods}
+          customRecipes={customRecipes}
           foodTracking={foodTracking}
           pediatricianAdvice={pediatricianAdvice}
           onUpdateAllergenTracking={onUpdateAllergenTracking}
@@ -121,58 +118,57 @@ export const LearnView: React.FC<LearnViewProps> = ({
       {subTab === 'safety' && <SafetyView focusSection={safetyFocus} />}
 
       {subTab === 'profile' && (
-        <section className="bg-white rounded-2xl border border-[#E2E8F0] p-5 space-y-4">
-          <div className="flex items-start justify-between gap-3">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-6 space-y-5">
+          <div className="flex items-start justify-between gap-4">
             <div>
-              <div className="text-xs font-medium text-[#64748B]">Baby Profile & Data</div>
-              <h1 className="text-xl font-bold text-[#161E29] mt-0.5">{profile.name}</h1>
-              <div className="text-xs text-[#64748B] font-mono tabular-nums mt-0.5">
-                Born {formatGermanDate(profile.dateOfBirth)} · {age.labelEn}
-              </div>
+              <h2 className="text-xl font-bold text-[#161E29]">{profile.name}</h2>
+              <p className="text-sm text-[#5B6472] mt-0.5 font-mono tabular-nums">
+                {age.labelEn} · {profile.mainMilkSource}
+              </p>
             </div>
             <button
               type="button"
               onClick={onOpenProfileModal}
-              className="min-h-[44px] px-4 rounded-xl bg-[#161E29] text-white text-xs font-semibold hover:bg-[#243041] transition-colors whitespace-nowrap"
+              className="min-h-[44px] px-4 rounded-xl bg-[#161E29] text-white text-xs font-semibold hover:bg-[#243041] transition-colors shrink-0"
             >
-              Edit & Backup
+              Open Full Profile &amp; History
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#E2E8F0] text-sm">
-            <div>
-              <div className="text-xs text-[#64748B]">Main Milk Source</div>
-              <div className="font-semibold text-[#161E29] mt-0.5">{profile.mainMilkSource}</div>
-              <div className="text-[11px] text-[#5B6472] mt-0.5">
-                {getMilkPrepNote(profile, 'puree')}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <div className="rounded-xl bg-[#F7F8FA] border border-[#E2E8F0] p-3.5">
+              <div className="text-xs text-[#5B6472]">Feeding style</div>
+              <div className="font-semibold text-[#161E29] mt-0.5">
+                {profile.feedingApproach}
               </div>
             </div>
-            <div>
-              <div className="text-xs text-[#64748B]">Foods Introduced</div>
-              <div className="font-semibold text-[#161E29] font-mono tabular-nums mt-0.5">
-                {introducedCount} foods tracked
-              </div>
-            </div>
-            <div className="sm:col-span-2">
-              <div className="text-xs text-[#64748B]">Feeding Approach</div>
-              <div className="font-medium text-[#161E29] mt-0.5">{profile.feedingApproach}</div>
-              <div className="text-[11px] text-[#5B6472] mt-0.5">
-                {getFeedingApproachNote(profile)}
-              </div>
-            </div>
-            <div className="sm:col-span-2">
-              <div className="text-xs text-[#64748B]">Feeding Goal</div>
-              <div className="font-medium text-[#161E29] mt-0.5">{profile.goal}</div>
-              <div className="text-[11px] text-[#5B6472] mt-0.5">
-                Active effect: {getGoalShortCue(profile)}
-              </div>
+            <div className="rounded-xl bg-[#F7F8FA] border border-[#E2E8F0] p-3.5">
+              <div className="text-xs text-[#5B6472]">Primary goal</div>
+              <div className="font-semibold text-[#161E29] mt-0.5">{profile.goal}</div>
             </div>
           </div>
 
-          <div className="empty:hidden pt-2 border-t border-[#E2E8F0] flex flex-col sm:flex-row sm:flex-wrap gap-2">
+          <div className="pt-2 border-t border-[#E2E8F0] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-semibold text-[#161E29]">
+                  Backup, History &amp; Reset
+                </div>
+                <div className="text-xs text-[#5B6472]">
+                  Export JSON backup, print food log for pediatrician, or adjust birth date.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenProfileModal}
+                className="min-h-[44px] px-4 rounded-xl border border-[#CBD5E1] bg-white text-[#161E29] text-xs font-semibold hover:bg-[#F7F8FA]"
+              >
+                Manage Profile &amp; Backup
+              </button>
+            </div>
             <PWAInstallButton />
           </div>
-        </section>
+        </div>
       )}
     </div>
   );

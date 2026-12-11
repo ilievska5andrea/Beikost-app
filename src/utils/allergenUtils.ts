@@ -10,7 +10,8 @@ import {
   SymptomTag,
   TextureOption,
 } from '../types';
-import { parseISODate } from './dateUtils';
+import { isValidISODate, parseISODate } from './dateUtils';
+import { normalizeOutcome, normalizeTexture } from './labels';
 
 export interface ScheduledAllergenOnDate {
   allergenId: string;
@@ -130,6 +131,7 @@ export function checkAllergenStackingWarning(
 }
 
 export function getDaysBetween(fromIso: string, toIso: string): number {
+  if (!isValidISODate(fromIso) || !isValidISODate(toIso)) return 0;
   const from = parseISODate(fromIso);
   const to = parseISODate(toIso);
   return Math.round((to.getTime() - from.getTime()) / (1000 * 60 * 60 * 24));
@@ -151,7 +153,8 @@ export function getAllergenRotationStatus(
   calendarEntries: CalendarEntry[],
   foodTracking: Record<string, FoodTrackingRecord>,
   todayIso: string,
-  allFoods?: FoodItem[]
+  allFoods?: FoodItem[],
+  customRecipes?: RecipeItem[]
 ): AllergenRotationStatus {
   const track = allergenTracking[allergenId];
   const dates: string[] = [];
@@ -170,32 +173,40 @@ export function getAllergenRotationStatus(
 
   for (const fId of matchingFoodIds) {
     const rec = foodTracking[fId];
-    if (!rec) continue;
+    if (!rec || !Array.isArray(rec.trials)) continue;
     for (const t of rec.trials) {
-      if (t.outcome !== 'not_offered' && t.outcome !== 'possible_reaction' && t.outcome !== 'refused') {
+      if (
+        t &&
+        t.outcome !== 'not_offered' &&
+        t.outcome !== 'possible_reaction' &&
+        t.outcome !== 'refused'
+      ) {
         dates.push(t.date);
       }
     }
   }
 
   for (const e of calendarEntries) {
-    if (!e.completed || e.skipped || e.outcome === 'possible_reaction' || e.outcome === 'refused') {
+    if (!e || !e.completed || e.skipped || e.outcome === 'possible_reaction' || e.outcome === 'refused') {
       continue;
     }
     if (e.allergenId === allergenId) {
       dates.push(e.date);
       continue;
     }
-    const ids = getEntryFoodIds(e);
+    const ids = getEntryFoodIds(e, customRecipes);
     if (ids.some((id) => matchingFoodIds.has(id))) {
       dates.push(e.date);
     }
   }
 
-  const validDates = Array.from(new Set(dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))).sort();
+  const validDates = Array.from(new Set(dates.filter((d) => isValidISODate(d)))).sort();
   const introduced = Boolean(track?.introduced || validDates.length > 0);
-  const firstIntroducedDate = track?.firstIntroducedDate || validDates[0];
-  const lastOfferedDate = validDates[validDates.length - 1] || track?.lastOfferedDate;
+  const firstIntroducedDate =
+    validDates[0] || (isValidISODate(track?.firstIntroducedDate) ? track?.firstIntroducedDate : undefined);
+  const lastOfferedDate =
+    validDates[validDates.length - 1] ||
+    (isValidISODate(track?.lastOfferedDate) ? track?.lastOfferedDate : undefined);
 
   if (!introduced) {
     return {
@@ -280,7 +291,8 @@ export function getAllergenExposureHistory(
   linkedFoodId: string,
   allFoods: FoodItem[],
   foodTracking: Record<string, FoodTrackingRecord>,
-  calendarEntries: CalendarEntry[]
+  calendarEntries: CalendarEntry[],
+  customRecipes?: RecipeItem[]
 ): AllergenExposureHistorySummary {
   const foodById = new Map(allFoods.map((f) => [f.id, f]));
   const matchingFoods = allFoods.filter(
@@ -292,8 +304,9 @@ export function getAllergenExposureHistory(
 
   for (const food of matchingFoods) {
     const rec = foodTracking[food.id];
-    if (!rec) continue;
+    if (!rec || !Array.isArray(rec.trials)) continue;
     for (const trial of rec.trials) {
+      if (!trial || typeof trial !== 'object') continue;
       const dedupeKey = trial.fromCalendarEntryId
         ? `cal:${trial.fromCalendarEntryId}:${food.id}`
         : `trial:${trial.id}`;
@@ -301,21 +314,21 @@ export function getAllergenExposureHistory(
       seenKey.add(dedupeKey);
       events.push({
         id: trial.id,
-        date: trial.date,
+        date: String(trial.date || ''),
         foodId: food.id,
         foodName: food.nameEn,
-        texture: trial.texture,
-        outcome: trial.outcome,
-        symptoms: trial.symptoms,
+        texture: normalizeTexture(trial.texture, food.defaultTexture),
+        outcome: normalizeOutcome(trial.outcome, 'accepted'),
+        symptoms: Array.isArray(trial.symptoms) ? trial.symptoms : undefined,
         notes: trial.notes,
       });
     }
   }
 
   for (const entry of calendarEntries) {
-    if (entry.skipped) continue;
+    if (!entry || entry.skipped) continue;
     if (!entry.completed && entry.outcome === 'not_offered') continue;
-    const ids = getEntryFoodIds(entry);
+    const ids = getEntryFoodIds(entry, customRecipes);
     const matchedId = ids.find((id) => matchingIds.has(id));
     const matchesAllergen = entry.allergenId === allergenId || Boolean(matchedId);
     if (!matchesAllergen) continue;
@@ -328,17 +341,17 @@ export function getAllergenExposureHistory(
     const foodObj = foodById.get(targetFoodId);
     events.push({
       id: entry.id,
-      date: entry.date,
+      date: String(entry.date || ''),
       foodId: targetFoodId,
       foodName: entry.customTitle || foodObj?.nameEn || getAllergenLabel(allergenId),
-      texture: entry.texture,
-      outcome: entry.outcome === 'not_offered' ? 'accepted' : entry.outcome,
-      symptoms: entry.symptoms,
+      texture: normalizeTexture(entry.texture, foodObj?.defaultTexture || 'puree'),
+      outcome: entry.outcome === 'not_offered' ? 'accepted' : normalizeOutcome(entry.outcome, 'accepted'),
+      symptoms: Array.isArray(entry.symptoms) ? entry.symptoms : undefined,
       notes: entry.notes,
     });
   }
 
-  events.sort((a, b) => b.date.localeCompare(a.date));
+  events.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
 
   const toleratedCount = events.filter(
     (e) => e.outcome === 'loved' || e.outcome === 'accepted'

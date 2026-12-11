@@ -34,6 +34,42 @@ export const TEXTURE_LABELS: Record<TextureOption, { label: string; short: strin
   finger_food: { label: 'Soft Piece (BLW)', short: 'Piece' },
 };
 
+export function normalizeTexture(
+  texture: unknown,
+  fallback: TextureOption = 'puree'
+): TextureOption {
+  if (texture === 'puree' || texture === 'mashed' || texture === 'finger_food') {
+    return texture;
+  }
+  return fallback;
+}
+
+export function getTextureLabel(texture: unknown): { label: string; short: string } {
+  return TEXTURE_LABELS[normalizeTexture(texture)];
+}
+
+const VALID_OUTCOMES = new Set<MealReactionOutcome>([
+  'not_offered',
+  'loved',
+  'accepted',
+  'disliked',
+  'mouthed',
+  'refused',
+  'gagged',
+  'coughed',
+  'possible_reaction',
+]);
+
+export function normalizeOutcome(
+  outcome: unknown,
+  fallback: MealReactionOutcome = 'not_offered'
+): MealReactionOutcome {
+  if (typeof outcome === 'string' && VALID_OUTCOMES.has(outcome as MealReactionOutcome)) {
+    return outcome as MealReactionOutcome;
+  }
+  return fallback;
+}
+
 export const OUTCOME_OPTIONS: {
   value: MealReactionOutcome;
   label: string;
@@ -155,6 +191,21 @@ export const SYMPTOM_TAG_OPTIONS: {
   },
 ];
 
+const VALID_SYMPTOM_TAGS = new Set<SymptomTag>(
+  SYMPTOM_TAG_OPTIONS.map((s) => s.value)
+);
+
+export function normalizeSymptomTags(tags: unknown): SymptomTag[] {
+  if (!Array.isArray(tags)) return [];
+  const seen = new Set<SymptomTag>();
+  for (const t of tags) {
+    if (typeof t === 'string' && VALID_SYMPTOM_TAGS.has(t as SymptomTag)) {
+      seen.add(t as SymptomTag);
+    }
+  }
+  return Array.from(seen);
+}
+
 export function getSymptomLabel(tag: SymptomTag): string {
   return SYMPTOM_TAG_OPTIONS.find((s) => s.value === tag)?.label || tag;
 }
@@ -176,12 +227,13 @@ export const REPEATED_TOLERANCE_THRESHOLD = 3;
 export function summarizeFoodRecord(record?: FoodTrackingRecord) {
   const emptySymptoms: Partial<Record<SymptomTag, number>> = {};
 
-  if (!record) {
+  if (!record || typeof record !== 'object') {
     return {
       introduced: false,
       timesTried: 0,
       toleratedCount: 0,
       mouthedCount: 0,
+      dislikedCount: 0,
       repeatedlyTolerated: false,
       toleranceStatus: 'not_introduced' as FoodToleranceStatus,
       toleranceLabel: 'New',
@@ -196,11 +248,19 @@ export function summarizeFoodRecord(record?: FoodTrackingRecord) {
     };
   }
 
-  const sorted = [...record.trials].sort((a, b) => a.date.localeCompare(b.date));
+  const rawTrials = Array.isArray(record.trials)
+    ? record.trials.filter((t) => Boolean(t && typeof t === 'object'))
+    : [];
+  const sorted = [...rawTrials].sort((a, b) =>
+    String(a.date || '').localeCompare(String(b.date || ''))
+  );
   const timesTried = sorted.length;
-  const firstDate = sorted[0]?.date;
-  const lastDate = sorted[sorted.length - 1]?.date;
-  const latestOutcome = sorted[sorted.length - 1]?.outcome ?? 'not_offered';
+  const firstDate = sorted[0]?.date || undefined;
+  const lastDate = sorted[sorted.length - 1]?.date || undefined;
+  const latestOutcome = normalizeOutcome(
+    sorted[sorted.length - 1]?.outcome,
+    'not_offered'
+  );
 
   const toleratedCount = sorted.filter(
     (t) => t.outcome === 'loved' || t.outcome === 'accepted'
@@ -214,8 +274,11 @@ export function summarizeFoodRecord(record?: FoodTrackingRecord) {
 
   const symptomCounts: Partial<Record<SymptomTag, number>> = {};
   for (const trial of sorted) {
-    for (const sym of trial.symptoms || []) {
-      symptomCounts[sym] = (symptomCounts[sym] || 0) + 1;
+    if (!Array.isArray(trial.symptoms)) continue;
+    for (const sym of trial.symptoms) {
+      if (VALID_SYMPTOM_TAGS.has(sym)) {
+        symptomCounts[sym] = (symptomCounts[sym] || 0) + 1;
+      }
     }
   }
 

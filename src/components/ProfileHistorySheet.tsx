@@ -33,6 +33,7 @@ import {
   RecipeItem,
   SymptomTag,
 } from '../types';
+import { getEntryFoodIds } from '../utils/allergenUtils';
 import { calculateBabyAge, formatGermanDate } from '../utils/dateUtils';
 import { getOutcomeLabel, getSymptomLabel, summarizeFoodRecord } from '../utils/labels';
 import {
@@ -164,7 +165,7 @@ export const ProfileHistorySheet: React.FC<ProfileHistorySheetProps> = ({
           .filter(
             (e) =>
               !e.skipped &&
-              (e.foodId === food.id || e.foodIds?.includes(food.id)) &&
+              getEntryFoodIds(e, customRecipes).includes(food.id) &&
               e.notes &&
               e.notes.trim() !== ''
           )
@@ -182,7 +183,7 @@ export const ProfileHistorySheet: React.FC<ProfileHistorySheetProps> = ({
         const db = b.summary.lastDate || '';
         return db.localeCompare(da);
       });
-  }, [allFoods, foodTracking, calendarEntries]);
+  }, [allFoods, foodTracking, calendarEntries, customRecipes]);
 
   const toleranceStats = useMemo(() => {
     let repeatedlyTolerated = 0;
@@ -380,14 +381,28 @@ export const ProfileHistorySheet: React.FC<ProfileHistorySheetProps> = ({
   };
 
   const handleDownloadBackup = () => {
-    const json = onExportBackup();
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `beikostzeit_${profile.name.toLowerCase()}_${todayIso}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const json = onExportBackup();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const safeNameSlug =
+        (profile.name || 'baby')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'baby';
+      a.download = `beikostzeit_${safeNameSlug}_${todayIso}.json`;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setSavedToast('Backup JSON downloaded.');
+    } catch {
+      setSavedToast('Could not download backup file on this device.');
+    }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -397,6 +412,9 @@ export const ProfileHistorySheet: React.FC<ProfileHistorySheetProps> = ({
     reader.onload = () => {
       const result = onImportBackup(String(reader.result || ''));
       setSavedToast(result.ok ? 'Backup restored.' : result.error || 'Could not restore backup.');
+    };
+    reader.onerror = () => {
+      setSavedToast('Could not read the selected backup file.');
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -413,6 +431,9 @@ export const ProfileHistorySheet: React.FC<ProfileHistorySheetProps> = ({
           ? result.summary || 'Partner records merged.'
           : result.error || 'Could not merge backup.'
       );
+    };
+    reader.onerror = () => {
+      setSavedToast('Could not read the selected partner backup file.');
     };
     reader.readAsText(file);
     e.target.value = '';

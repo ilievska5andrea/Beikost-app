@@ -29,18 +29,19 @@ import {
   FoodTrackingRecord,
   MealReactionOutcome,
   PediatricianAdvice,
+  RecipeItem,
   SymptomTag,
   TextureOption,
 } from '../types';
-import { checkAllergenStackingWarning } from '../utils/allergenUtils';
-import { formatGermanDate } from '../utils/dateUtils';
+import { checkAllergenStackingWarning, getEntryFoodIds } from '../utils/allergenUtils';
+import { formatGermanDate, isValidISODate } from '../utils/dateUtils';
 import {
   getOutcomeLabel,
   getSymptomLabel,
+  getTextureLabel,
   MEAL_SLOT_OPTIONS,
   summarizeFoodRecord,
   SYMPTOM_TAG_OPTIONS,
-  TEXTURE_LABELS,
 } from '../utils/labels';
 import {
   getDefaultTextureForProfile,
@@ -58,6 +59,7 @@ interface FoodDetailSheetProps {
   calendarEntries?: CalendarEntry[];
   allergenTracking?: Record<string, AllergenTracking>;
   allFoods?: FoodItem[];
+  customRecipes?: RecipeItem[];
   onClose: () => void;
   onToggleIntroduced: (foodId: string, introduced: boolean) => void;
   onLogTrial: (
@@ -89,6 +91,7 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
   calendarEntries = [],
   allergenTracking = {},
   allFoods = [],
+  customRecipes = [],
   onClose,
   onToggleIntroduced,
   onLogTrial,
@@ -103,9 +106,13 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
   const summary = summarizeFoodRecord(record);
   const photoUrl = getFoodPhotoUrl(food.id, food.category, food.nameEn);
   const babyName = profile?.name?.trim() || 'your baby';
+  const suitableTextures: TextureOption[] =
+    Array.isArray(food.suitableTextures) && food.suitableTextures.length > 0
+      ? food.suitableTextures
+      : ['puree', 'mashed', 'finger_food'];
   const defaultProfileTexture = getDefaultTextureForProfile(
     profile,
-    food.suitableTextures,
+    suitableTextures,
     food.defaultTexture
   );
   const defaultMealSlot: CalendarEntry['mealSlot'] =
@@ -140,9 +147,22 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
   const [foodNoteSaved, setFoodNoteSaved] = useState(false);
   const isFoodNoteComposingRef = useRef(false);
   const isFoodNoteFocusedRef = useRef(false);
+  const isFoodNoteDirtyRef = useRef(false);
+  const latestFoodIdRef = useRef(food.id);
+  const latestFoodNoteDraftRef = useRef(foodNoteDraft);
+  const onUpdateFoodNotesRef = useRef(onUpdateNotes);
   const foodNoteTimerRef = useRef<number | null>(null);
 
+  latestFoodNoteDraftRef.current = foodNoteDraft;
+  onUpdateFoodNotesRef.current = onUpdateNotes;
+
   useEffect(() => {
+    const prevFoodId = latestFoodIdRef.current;
+    if (prevFoodId && prevFoodId !== food.id && isFoodNoteDirtyRef.current) {
+      onUpdateFoodNotesRef.current(prevFoodId, latestFoodNoteDraftRef.current);
+    }
+    latestFoodIdRef.current = food.id;
+    isFoodNoteDirtyRef.current = false;
     setFoodNoteDraft(savedFoodNote);
     setFoodNoteSaved(false);
   }, [food.id]);
@@ -150,10 +170,26 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
   useEffect(() => {
     if (!isFoodNoteFocusedRef.current && !isFoodNoteComposingRef.current) {
       setFoodNoteDraft(savedFoodNote);
+      isFoodNoteDirtyRef.current = false;
     }
   }, [savedFoodNote]);
 
+  useEffect(() => {
+    return () => {
+      if (foodNoteTimerRef.current) {
+        window.clearTimeout(foodNoteTimerRef.current);
+      }
+      if (latestFoodIdRef.current && isFoodNoteDirtyRef.current) {
+        onUpdateFoodNotesRef.current(
+          latestFoodIdRef.current,
+          latestFoodNoteDraftRef.current
+        );
+      }
+    };
+  }, []);
+
   const commitFoodNote = (text: string, showSavedFeedback = false) => {
+    isFoodNoteDirtyRef.current = false;
     onUpdateNotes(food.id, text);
     if (showSavedFeedback) {
       setFoodNoteSaved(true);
@@ -169,13 +205,15 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
           [food.allergenId],
           calendarEntries,
           allFoods.length > 0 ? allFoods : [food],
-          allergenTracking
+          allergenTracking,
+          customRecipes
         )
       : null;
 
   const handleSchedule = () => {
-    onAddToCalendar(food, calDate, calTexture, calSlot);
-    setAddedBanner(`Added ${food.nameEn} (${calSlot}) to ${formatGermanDate(calDate)}.`);
+    const safeCalDate = isValidISODate(calDate) ? calDate : todayIso;
+    onAddToCalendar(food, safeCalDate, calTexture, calSlot);
+    setAddedBanner(`Added ${food.nameEn} (${calSlot}) to ${formatGermanDate(safeCalDate)}.`);
     setShowAddToCal(false);
   };
 
@@ -187,8 +225,9 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
 
   const handleSaveTrial = (e: React.FormEvent) => {
     e.preventDefault();
+    const safeTrialDate = isValidISODate(trialDate) ? trialDate : todayIso;
     onLogTrial(food.id, {
-      date: trialDate,
+      date: safeTrialDate,
       outcome: trialOutcome,
       texture: trialTexture,
       notes: trialNotes.trim(),
@@ -589,7 +628,7 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                   (e) =>
                     !e.skipped &&
                     !syncedEntryIds.has(e.id) &&
-                    (e.foodId === food.id || e.foodIds?.includes(food.id)) &&
+                    getEntryFoodIds(e, customRecipes).includes(food.id) &&
                     (e.notes.trim() !== '' || e.outcome !== 'not_offered')
                 )
                 .sort((a, b) => b.date.localeCompare(a.date));
@@ -613,7 +652,7 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                         </>
                       )}
                       <span className="mx-1.5 text-[#5B6472]">·</span>
-                      <span className="text-[#5B6472]">{TEXTURE_LABELS[m.texture].short}</span>
+                      <span className="text-[#5B6472]">{getTextureLabel(m.texture).short}</span>
                       {m.notes && <div className="text-[#334155] mt-0.5">{m.notes}</div>}
                     </li>
                   ))}
@@ -628,7 +667,7 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                           {getOutcomeLabel(t.outcome)}
                         </span>
                         <span className="mx-1.5 text-[#5B6472]">·</span>
-                        <span className="text-[#5B6472]">{TEXTURE_LABELS[t.texture].short}</span>
+                        <span className="text-[#5B6472]">{getTextureLabel(t.texture).short}</span>
                         {t.symptoms && t.symptoms.length > 0 && (
                           <div className="text-[11px] text-[#92400E] mt-0.5">
                             Patterns: {t.symptoms.map((s) => getSymptomLabel(s)).join(' · ')}
@@ -670,6 +709,7 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                 onChange={(e) => {
                   const val = e.target.value;
                   setFoodNoteDraft(val);
+                  isFoodNoteDirtyRef.current = true;
                   setFoodNoteSaved(false);
                   if (!isFoodNoteComposingRef.current) {
                     commitFoodNote(val, false);
@@ -678,7 +718,7 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                 onBlur={() => {
                   isFoodNoteFocusedRef.current = false;
                   isFoodNoteComposingRef.current = false;
-                  if (foodNoteDraft !== savedFoodNote) {
+                  if (foodNoteDraft !== savedFoodNote || isFoodNoteDirtyRef.current) {
                     commitFoodNote(foodNoteDraft, true);
                   }
                 }}
@@ -756,9 +796,9 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                     onChange={(e) => setTrialTexture(e.target.value as TextureOption)}
                     className="w-full min-h-[44px] rounded-xl border border-[#CBD5E1] bg-white px-2.5 text-base sm:text-sm"
                   >
-                    {food.suitableTextures.map((tex) => (
+                    {suitableTextures.map((tex) => (
                       <option key={tex} value={tex}>
-                        {TEXTURE_LABELS[tex].short}
+                        {getTextureLabel(tex).short}
                       </option>
                     ))}
                   </select>
@@ -912,9 +952,9 @@ export const FoodDetailSheet: React.FC<FoodDetailSheetProps> = ({
                     onChange={(e) => setCalTexture(e.target.value as TextureOption)}
                     className="w-full min-h-[44px] rounded-xl border border-[#CBD5E1] bg-white px-2.5 text-base sm:text-sm"
                   >
-                    {food.suitableTextures.map((tex) => (
+                    {suitableTextures.map((tex) => (
                       <option key={tex} value={tex}>
-                        {TEXTURE_LABELS[tex].short}
+                        {getTextureLabel(tex).short}
                       </option>
                     ))}
                   </select>

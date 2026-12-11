@@ -49,7 +49,9 @@ interface FoodsViewProps {
   allergenTracking?: Record<string, AllergenTracking>;
   pediatricianAdvice?: PediatricianAdvice;
   onSelectFood: (food: FoodItem) => void;
-  onAddCustomFood: (food: FoodItem) => void;
+  onAddCustomFood: (
+    food: FoodItem
+  ) => { ok: boolean; food: FoodItem; duplicate?: boolean } | void;
 }
 
 const CATEGORIES: ('All' | FoodCategory)[] = [
@@ -109,6 +111,8 @@ export const FoodsView: React.FC<FoodsViewProps> = ({
   const [newFromMonth, setNewFromMonth] = useState('From 5–7 months');
   const [newPrep, setNewPrep] = useState('');
   const [newCookTime, setNewCookTime] = useState('10–15 min (practical estimate)');
+  const [customFoodError, setCustomFoodError] = useState<string | null>(null);
+  const [duplicateFoodMatch, setDuplicateFoodMatch] = useState<FoodItem | null>(null);
 
   const ironSummary = useMemo(
     () => analyzeIronAndNutrients(allFoods, foodTracking, calendarEntries, todayIso),
@@ -156,11 +160,29 @@ export const FoodsView: React.FC<FoodsViewProps> = ({
 
   const handleCreateCustomFood = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newNameEn.trim()) return;
+    const cleanName = newNameEn.trim();
+    if (!cleanName) {
+      setCustomFoodError('Please enter a food name.');
+      return;
+    }
+
+    const norm = (val: string) => val.trim().replace(/\s+/g, ' ').toLowerCase();
+    const cleanDe = newNameDe.trim();
+    const candidateKeys = [norm(cleanName), ...(cleanDe ? [norm(cleanDe)] : [])];
+    const existingDup = allFoods.find((f) => {
+      const fKeys = [norm(f.nameEn), norm(f.nameDe || '')].filter(Boolean);
+      return fKeys.some((k) => candidateKeys.includes(k));
+    });
+    if (existingDup) {
+      setCustomFoodError(`"${existingDup.nameEn}" is already in your Foods library.`);
+      setDuplicateFoodMatch(existingDup);
+      return;
+    }
+
     const custom: FoodItem = {
       id: `custom_${Date.now()}`,
-      nameEn: newNameEn.trim(),
-      nameDe: newNameDe.trim() || newNameEn.trim(),
+      nameEn: cleanName,
+      nameDe: newNameDe.trim() || cleanName,
       category: newCat,
       fromMonth: newFromMonth,
       fromMonthNote: 'Custom entry added by parent; confirm readiness cues and baby-safe soft texture.',
@@ -190,12 +212,19 @@ export const FoodsView: React.FC<FoodsViewProps> = ({
       sources: [GERMAN_SOURCES.practicalPrep],
       isCustom: true,
     };
-    onAddCustomFood(custom);
+    const res = onAddCustomFood(custom);
+    if (res && res.ok === false) {
+      setCustomFoodError(`"${res.food.nameEn}" is already in your Foods library.`);
+      setDuplicateFoodMatch(res.food);
+      return;
+    }
+    setCustomFoodError(null);
+    setDuplicateFoodMatch(null);
     setNewNameEn('');
     setNewNameDe('');
     setNewPrep('');
     setShowAddForm(false);
-    onSelectFood(custom);
+    onSelectFood(res?.food ?? custom);
   };
 
   return (
@@ -247,7 +276,11 @@ export const FoodsView: React.FC<FoodsViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => setShowAddForm(true)}
+              onClick={() => {
+                setCustomFoodError(null);
+                setDuplicateFoodMatch(null);
+                setShowAddForm(true);
+              }}
               className="min-h-[44px] px-3.5 rounded-xl bg-[#161E29] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#243041] transition-colors whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
@@ -688,6 +721,27 @@ export const FoodsView: React.FC<FoodsViewProps> = ({
               </button>
             </div>
 
+            {customFoodError && (
+              <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2 text-xs font-medium text-[#991B1B] flex items-center justify-between gap-2">
+                <span>{customFoodError}</span>
+                {duplicateFoodMatch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const match = duplicateFoodMatch;
+                      setCustomFoodError(null);
+                      setDuplicateFoodMatch(null);
+                      setShowAddForm(false);
+                      onSelectFood(match);
+                    }}
+                    className="font-semibold underline shrink-0"
+                  >
+                    Open
+                  </button>
+                )}
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-[#5B6472] mb-1">
                 Food Name (English) *
@@ -696,7 +750,13 @@ export const FoodsView: React.FC<FoodsViewProps> = ({
                 required
                 type="text"
                 value={newNameEn}
-                onChange={(e) => setNewNameEn(e.target.value)}
+                onChange={(e) => {
+                  setNewNameEn(e.target.value);
+                  if (customFoodError) {
+                    setCustomFoodError(null);
+                    setDuplicateFoodMatch(null);
+                  }
+                }}
                 placeholder="e.g., Fennel"
                 className="w-full min-h-[44px] rounded-xl border border-[#CBD5E1] bg-[#F7F8FA] px-3 text-base sm:text-sm"
               />

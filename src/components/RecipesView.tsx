@@ -26,7 +26,9 @@ interface RecipesViewProps {
   favoriteRecipeIds?: string[];
   onToggleFavorite?: (recipeId: string) => void;
   onSelectRecipe: (recipe: RecipeItem) => void;
-  onAddCustomRecipe?: (recipe: RecipeItem) => void;
+  onAddCustomRecipe?: (
+    recipe: RecipeItem
+  ) => { ok: boolean; recipe: RecipeItem; duplicate?: boolean } | void;
 }
 
 type AgeFilter = 'all' | '7-8' | '9-10' | '11-12';
@@ -837,10 +839,14 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       {showAddRecipe && onAddCustomRecipe && (
         <AddRecipeModal
           allFoods={allFoods}
+          existingRecipes={recipes}
           onClose={() => setShowAddRecipe(false)}
           onSaveRecipe={(newRecipe) => {
-            onAddCustomRecipe(newRecipe);
-            onSelectRecipe(newRecipe);
+            const res = onAddCustomRecipe(newRecipe);
+            if (!res || res.ok) {
+              onSelectRecipe(res?.recipe ?? newRecipe);
+            }
+            return res;
           }}
         />
       )}

@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { getFoodPhotoUrl, getRecipePhotoUrl } from '../data/foodImages';
-import { getRecipeById, mergeRecipes } from '../data/recipes';
+import { detectRecipeAllergenIds, getRecipeById, mergeRecipes } from '../data/recipes';
 import { useModalBehavior } from '../hooks/useModalBehavior';
 import { useTodayIso } from '../hooks/useTodayIso';
 import { dismissKeyboard, scrollSearchRowIntoView } from '../hooks/useVisualViewport';
@@ -45,6 +45,7 @@ import {
 import {
   formatCombinedMealTitle,
   getMealSlotLabel,
+  getTextureLabel,
   MEAL_SLOT_OPTIONS,
   normalizeMealSlot,
   TEXTURE_LABELS,
@@ -482,17 +483,23 @@ export const MonthlyPlanEditorSheet: React.FC<MonthlyPlanEditorSheetProps> = ({
       .map((id) => foodById.get(id))
       .filter((f): f is FoodItem => !!f);
     const allergenFood = matchedFoods.find((f) => f.isCommonAllergen);
-    const isMilkPorridge =
-      composer.selectedRecipeId === 'recipe_milk_cereal_porridge' ||
-      ids.includes('milk_porridge');
-    const isAllergen = !!allergenFood || isMilkPorridge;
-    const allergenId = isMilkPorridge ? 'milk' : allergenFood?.allergenId;
     const matchedRecipe =
       composer.selectedRecipeId
         ? getRecipeById(composer.selectedRecipeId, customRecipes)
         : ids.length > 1
         ? findMatchingRecipeForFoods(ids, customRecipes)
         : undefined;
+    const recipeAllergens = matchedRecipe
+      ? detectRecipeAllergenIds(matchedRecipe, allFoods)
+      : [];
+    const isMilkPorridge =
+      composer.selectedRecipeId === 'recipe_milk_cereal_porridge' ||
+      ids.includes('milk_porridge');
+    const allergenId =
+      allergenFood?.allergenId ||
+      recipeAllergens[0] ||
+      (isMilkPorridge ? 'milk' : undefined);
+    const isAllergen = Boolean(allergenFood || recipeAllergens.length > 0 || isMilkPorridge);
     const finalTitle =
       cleanTitle ||
       buildComboTitle(ids, allFoods, composer.texture, customRecipes) ||
@@ -1011,7 +1018,7 @@ export const MonthlyPlanEditorSheet: React.FC<MonthlyPlanEditorSheetProps> = ({
                             )}
                             <div className="min-w-0">
                               <div className="text-[11px] text-[#5B6472]">
-                                {getDisplaySlot(entry.mealSlot)} · {TEXTURE_LABELS[entry.texture].short}
+                                {getDisplaySlot(entry.mealSlot)} · {getTextureLabel(entry.texture).short}
                               </div>
                               <div className="text-sm font-semibold text-[#161E29] leading-snug break-words">
                                 {title}

@@ -287,7 +287,7 @@ describe('Caregiver Merge', () => {
 
     const res = mergeCaregiverStates(parentA, parentB);
     expect(res.addedMeals).toBe(1);
-    expect(res.addedTrials).toBe(1);
+    expect(res.addedTrials).toBe(3);
     expect(res.addedShopping).toBe(1);
     expect(res.addedRecipes).toBe(1);
 
@@ -295,6 +295,10 @@ describe('Caregiver Merge', () => {
     expect(updatedShared?.completed).toBe(true);
     expect(updatedShared?.outcome).toBe('loved');
 
+    expect(res.merged.foodTracking['carrot'].introduced).toBe(true);
+    expect(res.merged.foodTracking['carrot'].trials).toHaveLength(1);
+    expect(res.merged.foodTracking['oats'].introduced).toBe(true);
+    expect(res.merged.foodTracking['oats'].trials).toHaveLength(1);
     expect(res.merged.foodTracking['egg'].introduced).toBe(true);
     expect(res.merged.allergenTracking['egg'].firstIntroducedDate).toBe('2026-10-10');
     expect(res.merged.shoppingList).toHaveLength(2);

@@ -141,9 +141,22 @@ export const RecipeDetailSheet: React.FC<RecipeDetailSheetProps> = ({
   const [mealNoteSaved, setMealNoteSaved] = useState(false);
   const isComposingRef = useRef(false);
   const isFocusedRef = useRef(false);
+  const isDirtyRef = useRef(false);
+  const latestEntryIdRef = useRef(primaryMealEntry?.id);
+  const latestNoteDraftRef = useRef(mealNoteDraft);
+  const onUpdateNotesRef = useRef(onUpdateNotes);
   const savedTimerRef = useRef<number | null>(null);
 
+  latestNoteDraftRef.current = mealNoteDraft;
+  onUpdateNotesRef.current = onUpdateNotes;
+
   useEffect(() => {
+    const prevId = latestEntryIdRef.current;
+    if (prevId && prevId !== primaryMealEntry?.id && isDirtyRef.current && onUpdateNotesRef.current) {
+      onUpdateNotesRef.current(prevId, latestNoteDraftRef.current);
+    }
+    latestEntryIdRef.current = primaryMealEntry?.id;
+    isDirtyRef.current = false;
     setMealNoteDraft(savedMealNote);
     setMealNoteSaved(false);
   }, [primaryMealEntry?.id]);
@@ -151,11 +164,24 @@ export const RecipeDetailSheet: React.FC<RecipeDetailSheetProps> = ({
   useEffect(() => {
     if (!isFocusedRef.current && !isComposingRef.current) {
       setMealNoteDraft(savedMealNote);
+      isDirtyRef.current = false;
     }
   }, [savedMealNote]);
 
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      if (latestEntryIdRef.current && isDirtyRef.current && onUpdateNotesRef.current) {
+        onUpdateNotesRef.current(latestEntryIdRef.current, latestNoteDraftRef.current);
+      }
+    };
+  }, []);
+
   const commitMealNote = (text: string, showSaved = false) => {
     if (!primaryMealEntry || !onUpdateNotes) return;
+    isDirtyRef.current = false;
     onUpdateNotes(primaryMealEntry.id, text);
     if (showSaved) {
       setMealNoteSaved(true);
@@ -707,6 +733,7 @@ export const RecipeDetailSheet: React.FC<RecipeDetailSheetProps> = ({
                     onChange={(e) => {
                       const val = e.target.value;
                       setMealNoteDraft(val);
+                      isDirtyRef.current = true;
                       setMealNoteSaved(false);
                       if (!isComposingRef.current) {
                         commitMealNote(val, false);
@@ -715,7 +742,7 @@ export const RecipeDetailSheet: React.FC<RecipeDetailSheetProps> = ({
                     onBlur={() => {
                       isFocusedRef.current = false;
                       isComposingRef.current = false;
-                      if (mealNoteDraft !== savedMealNote) {
+                      if (mealNoteDraft !== savedMealNote || isDirtyRef.current) {
                         commitMealNote(mealNoteDraft, true);
                       }
                     }}
